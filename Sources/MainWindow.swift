@@ -41,7 +41,7 @@ enum SectionID: String, CaseIterable {
 }
 
 struct MainWindow: View {
-    let lifetime: CleanupLifetime
+    @ObservedObject var lifetime: CleanupLifetime
     @State private var section = SectionID.cleanup
     @State private var disk = Disk()
     @StateObject private var catalog = CatalogModel()
@@ -49,7 +49,7 @@ struct MainWindow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar
+            sidebar.disabled(lifetime.checking || lifetime.moving)
             ZStack {
                 // Keep the selection and ongoing operations alive while browsing.
                 Dashboard(lifetime: lifetime)
@@ -58,7 +58,7 @@ struct MainWindow: View {
                     .accessibilityHidden(section != .cleanup)
                     .opacity(section == .cleanup ? 1 : 0)
                 if section != .cleanup {
-                    CatalogBrowser(section: section, model: catalog).id(section)
+                    CatalogBrowser(section: section, model: catalog, lifetime: lifetime).id(section)
                 }
             }
         }

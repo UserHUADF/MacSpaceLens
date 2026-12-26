@@ -74,13 +74,37 @@ func testCatalog(in folder: URL) async throws {
     try await until { !model.running && !model.searching }
     precondition(model.phase == .finished && model.progress.total == 211)
     precondition(model.entries.count == 100 && model.hasNext)
+    let policy = RemovalPolicy(home: folder.path)
+    model.mark(apps[0], checked: true, policy: policy)
+    precondition(model.marked.isEmpty)
+    model.mark(matches[0], checked: true, policy: policy)
     model.show(CatalogQuery(text: "notes", page: 2))
+    try await until { !model.searching }
+    precondition(model.entries.count == 7)
+    model.mark(model.entries[0], checked: true, policy: policy)
+    precondition(model.marked.count == 2)
+    model.show(CatalogQuery(text: "temporary query"))
     model.show(CatalogQuery(kind: .installer, text: "mpkg"))
     try await until { !model.searching }
     precondition(model.entries == packages && !model.hasNext)
+    model.mark(packages[0], checked: true, policy: policy)
+    model.mark(packages[0], checked: true, policy: policy)
+    precondition(model.marked.count == 3)
+    model.mark(matches[0], checked: false, policy: policy)
+    precondition(model.marked.count == 2)
     model.show(CatalogQuery(text: "no such file"))
     try await until { !model.searching }
     precondition(model.entries.isEmpty && !model.searchFailed)
+    precondition(model.marked.count == 2)
+    await model.refreshAfterRemoval(RemovalReport(moved: ["/mock/application.app"]), uninstall: true)
+    try await until { !model.running && !model.searching }
+    precondition(model.marked.count == 2 && model.progress.total == 211)
+    await model.refreshAfterRemoval(RemovalReport(moved: [packages[0].path]), uninstall: false)
+    try await until { !model.running && !model.searching }
+    precondition(model.marked.isEmpty && model.progress.total == 210 && model.progress.installers == 1)
+    model.show(CatalogQuery(kind: .installer))
+    try await until { !model.searching }
+    precondition(model.entries.map(\.name) == [strange])
     try fm.createDirectory(at: app.appending(path: "LoginItems/Helper.app"), withIntermediateDirectories: true)
     model.show(CatalogQuery(kind: .app))
     model.start(roots: [folder.path])
@@ -89,5 +113,15 @@ func testCatalog(in folder: URL) async throws {
     model.show(CatalogQuery(kind: .app, hideEmbedded: true))
     try await until { !model.searching }
     precondition(model.entries.count == 1 && model.entries.first?.identifier == "test.local.editor")
+    let path = apps[0].path
+    await model.refreshAfterRemoval(RemovalReport(moved: [path], directories: [path]), uninstall: true)
+    try await until { !model.running && !model.searching }
+    precondition(model.entries.isEmpty && model.progress.applications == 0 && model.progress.total == 209)
+    precondition(fm.fileExists(atPath: path))
+    let old = try store.discard([docs.path], directories: [docs.path])
+    precondition(old.total == 4 && old.installers == 2 && old.applications == 1)
+    let remaining = try store.page(CatalogQuery())
+    precondition(remaining.contains { $0.name == strange } && remaining.allSatisfy { !$0.path.hasPrefix(docs.path + "/") })
+    print("Passed: cross-page picks, repeated index updates and handling nested paths")
     print("Passed: bundle metadata, literal path search, filters, sorting, paging, cancellation and refreshed results")
 }

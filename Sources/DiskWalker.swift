@@ -21,13 +21,13 @@ enum DiskWalker {
         let stream: UnsafeMutablePointer<DIR>
         let path: String
         let prefix: String
-        let modified: Int64
+        let info: stat
         var bytes: Int64
         var partial = false
     }
 
     static func walk(roots: [String], cancelled: () -> Bool,
-                     visit: (_ path: String, _ allocated: Int64, _ modified: Int64, _ isDirectory: Bool, _ partial: Bool) -> Void,
+                     visit: (_ path: String, _ allocated: Int64, _ info: stat, _ partial: Bool) -> Void,
                      issue: (_ path: String) -> Void) {
         // A dispatch worker may be reused by another task. Restore its original policy.
         let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
@@ -49,11 +49,10 @@ enum DiskWalker {
             // Leave a directory on the stack until all its children have been reported.
             func enter(_ parent: Int32, _ name: String, _ path: String, _ info: stat) -> Usage? {
                 let bytes = Int64(info.st_blocks) * 512
-                let modified = Int64(info.st_mtimespec.tv_sec)
                 switch info.st_mode & S_IFMT {
                 case S_IFREG:
                     // Every hard link is searchable, but only charge its blocks once.
-                    visit(path, bytes, modified, false, false)
+                    visit(path, bytes, info, false)
                     if info.st_nlink > 1 && !links.insert(Identity(info)).inserted { return (0, false) }
                     return (bytes, false)
                 case S_IFDIR:
@@ -64,7 +63,7 @@ enum DiskWalker {
 
                 func unreadable() -> Usage {
                     issue(path)
-                    visit(path, bytes, modified, true, true)
+                    visit(path, bytes, info, true)
                     return (bytes, true)
                 }
 
@@ -77,7 +76,7 @@ enum DiskWalker {
                     return unreadable()
                 }
                 stack.append(Folder(stream: stream, path: path, prefix: path == "/" ? "/" : path + "/",
-                                    modified: modified, bytes: bytes))
+                                    info: info, bytes: bytes))
                 return nil
             }
 
@@ -92,7 +91,7 @@ enum DiskWalker {
                     let partial = failed || folder.partial
                     closedir(folder.stream)
                     stack.removeLast()
-                    visit(folder.path, folder.bytes, folder.modified, true, partial)
+                    visit(folder.path, folder.bytes, folder.info, partial)
                     if stack.isEmpty { return (folder.bytes, partial) }
                     stack[index - 1].bytes += folder.bytes
                     if partial { stack[index - 1].partial = true }

@@ -3,6 +3,10 @@ import SwiftUI
 struct CatalogBrowser: View {
     let section: SectionID
     @ObservedObject var model: CatalogModel
+    let lifetime: CleanupLifetime
+    @State private var pending: RemovalPlan?
+    @State private var activity: String?
+    @State private var errorText: String?
     @State private var keyword = ""
     @State private var location = ""
     @State private var hideEmbedded = false
@@ -23,11 +27,14 @@ struct CatalogBrowser: View {
         VStack(spacing: 16) {
             header
             filters
+            if let report = model.report {
+                RemovalBanner(report: report) { model.report = nil }
+            }
             if let entry = current {
                 GeometryReader { proxy in
                     HStack(spacing: 16) {
                         results(selected: entry, wide: proxy.size.width > 890)
-                        FileInspector(entry: entry).id(entry.id)
+                        FileInspector(entry: entry, canCheckResidues: model.phase == .finished, uninstall: { review(app: entry) }).id(entry.id)
                             .frame(width: min(405, max(300, proxy.size.width * 0.35)))
                             .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
                     }
@@ -35,13 +42,130 @@ struct CatalogBrowser: View {
             } else {
                 empty.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if section != .apps { deletionBar }
         }
         .padding(.horizontal, 24).padding(.vertical, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(LensTheme.canvas)
+        .disabled(activity != nil)
+        .overlay {
+            if let activity {
+                ZStack {
+                    LensTheme.canvas.opacity(0.68)
+                    HStack(spacing: 14) {
+                        ProgressView().controlSize(.small)
+                        Text(activity).fontWeight(.medium)
+                    }.padding(22).background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+                        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+                }
+            }
+        }
         .onAppear { model.show(query) }
         .onChange(of: query) { _, _ in load(0) }
+        .sheet(item: $pending) { plan in
+            RemovalReview(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan, included: $0) })
+        }
+        .alert("未执行操作", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+            Button("知道了") { errorText = nil }
+        } message: { Text(errorText ?? "") }
         .sheet(isPresented: $showScope) { CoverageView(progress: model.progress) }
+    }
+
+    private var deletionBar: some View {
+        let marked = model.marked
+        let hidden = marked.count - model.entries.filter { marked[$0.path]?.stamp == $0.stamp }.count
+        let bytes = marked.values.reduce(Int64(0)) { $0 + $1.bytes }
+        return HStack(spacing: 13) {
+            if marked.isEmpty {
+                Label("勾选文件或安装包，可跨页批量删除", systemImage: "checkmark.square")
+                    .foregroundStyle(LensTheme.muted)
+            } else {
+                Button("取消勾选") { model.clearMarks() }
+                if hidden > 0 {
+                    Label("含当前列表外 \(hidden) 项", systemImage: "eye.slash")
+                        .font(.callout).foregroundStyle(LensTheme.amber)
+                }
+            }
+            Spacer()
+            Text("已勾选 \(marked.count) 项").foregroundStyle(LensTheme.muted)
+            Text(capacity(bytes)).font(.system(size: 17, weight: .semibold, design: .rounded))
+            Button { review() } label: {
+                Label("批量删除", systemImage: "trash").fontWeight(.semibold)
+                    .padding(.horizontal, 8).padding(.vertical, 2)
+            }.controlSize(.large).buttonStyle(.borderedProminent).tint(.red)
+                .disabled(marked.isEmpty).help("核对完整清单，确认后才移入废纸篓")
+        }.padding(.horizontal, 18).frame(height: 58)
+            .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func running(_ app: CatalogEntry) -> Bool {
+        NSWorkspace.shared.runningApplications.contains {
+            $0.bundleURL?.path == app.path || ($0.bundleIdentifier != nil && $0.bundleIdentifier == app.identifier)
+        }
+    }
+
+    private func anotherCopy(_ app: CatalogEntry) -> Bool {
+        guard let id = app.identifier, id.utf8.count <= 180 else { return true }
+        return NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).contains {
+            $0.path != app.path && FileManager.default.fileExists(atPath: $0.path)
+        }
+    }
+
+    private func review(app: CatalogEntry? = nil) {
+        guard activity == nil, pending == nil, !lifetime.moving, !lifetime.checking else { return }
+        let files = app == nil ? model.marked.values.sorted { $0.path < $1.path } : []
+        guard app != nil || !files.isEmpty else { return }
+        let index = model.completedIndex
+        lifetime.checking = true
+        activity = app == nil ? "正在核对已选文件与占用状态" : "正在核对应用、运行状态和关联残留"
+        Task { @MainActor in
+            defer { lifetime.checking = false; activity = nil }
+            do {
+                let opened = try await Task.detached { try FileID.opened() }.value
+                let active = app.map(running) ?? false
+                let duplicate = app.map(anotherCopy) ?? false
+                pending = await Task.detached {
+                    if let app {
+                        let unique = duplicate ? false : app.identifier.flatMap { index?.uniqueApplication($0) }
+                        return RemovalPlan.uninstall(app, opened: opened, running: active, unique: unique)
+                    }
+                    return RemovalPlan.files(files, opened: opened)
+                }.value
+            } catch {
+                errorText = "无法确认文件占用情况，未移动任何项目。请稍后重试。"
+            }
+        }
+    }
+
+    private func confirm(_ plan: RemovalPlan, included: Set<String>) {
+        guard pending?.id == plan.id, !included.isEmpty, activity == nil, !lifetime.moving else { return }
+        pending = nil
+        lifetime.moving = true
+        activity = "正在复核并移到废纸篓"
+        Task { @MainActor in
+            defer { activity = nil; lifetime.finish() }
+            do {
+                let opened = try await Task.detached { try FileID.opened() }.value
+                if let app = plan.app, included.count > 1, anotherCopy(app) {
+                    errorText = "检测到同一应用的其他副本，未移动应用或残留。请重新扫描。"
+                    return
+                }
+                let active = plan.app.map(running) ?? false
+                let report = await Task.detached {
+                    plan.execute(included: included, opened: opened, running: active) { batch in
+                        try FileManager.default.trashItem(at: batch, resultingItemURL: nil)
+                    }
+                }.value
+                if !report.moved.isEmpty || report.recovery != nil {
+                    page = 0
+                    selection = nil
+                    NotificationCenter.default.post(name: Notification.Name("SpaceLensCatalogChanged"), object: nil)
+                }
+                await model.refreshAfterRemoval(report, uninstall: plan.app != nil)
+            } catch {
+                errorText = "无法复核文件占用情况，未移动任何项目。"
+            }
+        }
     }
 
     private func load(_ number: Int) {
@@ -87,6 +211,7 @@ struct CatalogBrowser: View {
                 Button {
                     page = 0
                     selection = nil
+                    model.clearMarks()
                     model.start()
                 } label: {
                     Label("重新扫描", systemImage: "arrow.clockwise").fontWeight(.medium)
@@ -151,6 +276,31 @@ struct CatalogBrowser: View {
     }
 
     private func resultRow(_ item: CatalogEntry, selected: String, wide: Bool) -> some View {
+        HStack(spacing: 0) {
+            if section != .apps {
+                if item.kind == .app {
+                    Image(systemName: "square.grid.2x2").foregroundStyle(LensTheme.muted)
+                        .frame(width: 28).help("应用需单独卸载")
+                } else if let reason = RemovalPolicy.current.blocked(item) {
+                    Image(systemName: "lock.fill").foregroundStyle(LensTheme.muted)
+                        .frame(width: 28).help(reason).accessibilityLabel("不可勾选，" + reason)
+                } else {
+                    Toggle(item.name, isOn: Binding(get: {
+                        model.marked[item.path]?.stamp == item.stamp
+                    }, set: { checked in
+                        selection = item.id
+                        model.mark(item, checked: checked)
+                    })).labelsHidden().toggleStyle(.checkbox).frame(width: 28)
+                        .accessibilityLabel("勾选移入废纸篓 " + item.name)
+                }
+            }
+            fileButton(item, selected: selected, wide: wide)
+        }
+        .padding(.leading, 6)
+        .background(item.id == selected ? LensTheme.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func fileButton(_ item: CatalogEntry, selected: String, wide: Bool) -> some View {
         Button { selection = item.id } label: {
             HStack(spacing: 12) {
                 FileTile(entry: item, size: 32)
@@ -172,7 +322,6 @@ struct CatalogBrowser: View {
                     .frame(width: 92, alignment: .trailing)
             }
             .padding(.horizontal, 10).frame(height: 54).contentShape(Rectangle())
-            .background(item.id == selected ? LensTheme.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain).help(item.path)
         .accessibilityAddTraits(item.id == selected ? .isSelected : [])
@@ -181,6 +330,7 @@ struct CatalogBrowser: View {
     private func results(selected: CatalogEntry, wide: Bool) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
+                if section != .apps { Text("勾选").frame(width: 26) }
                 Text("名称与位置")
                 Spacer()
                 if model.searching { ProgressView().controlSize(.mini) }
@@ -199,7 +349,7 @@ struct CatalogBrowser: View {
             }.id(page)
             Divider()
             HStack(spacing: 12) {
-                Label("只读", systemImage: "lock.shield")
+                if section == .apps { Text("选中应用查看卸载选项") }
                 if page > 0 || model.hasNext {
                     let start = page * CatalogQuery.pageSize + 1
                     Text("显示第 \(start)–\(start + model.entries.count - 1) 项")
@@ -270,12 +420,14 @@ private struct FileTile: View {
 
 private struct FileInspector: View {
     let entry: CatalogEntry
+    let canCheckResidues: Bool
+    let uninstall: () -> Void
     @State private var copied = false
     @State private var missing = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: entry.kind == .app ? 10 : 16) {
                 HStack(spacing: 12) {
                     FileTile(entry: entry, size: 46)
                     VStack(alignment: .leading, spacing: 4) {
@@ -289,12 +441,23 @@ private struct FileInspector: View {
                     Text(entry.sizeText).font(.system(size: 24, weight: .semibold, design: .rounded))
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                     .background(LensTheme.canvas, in: RoundedRectangle(cornerRadius: 9))
+                if let reason = RemovalPolicy.current.blocked(entry) {
+                    Label(reason, systemImage: "lock.fill")
+                        .font(.callout).foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
+                } else if entry.kind == .app {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(action: uninstall) {
+                            Label("一键卸载", systemImage: "trash").frame(maxWidth: .infinity)
+                        }.tint(.red).controlSize(.large)
+                        Text(canCheckResidues ? "先列出应用和关联残留，由你确认移入废纸篓。" :
+                             "扫描完成后可核对残留，目前只能卸载应用。")
+                            .font(.callout).foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 field("修改时间", entry.date.formatted(date: .abbreviated, time: .shortened))
                 if let version = entry.version { field("版本", version) }
                 if let identifier = entry.identifier { field("应用标识", identifier) }
-                if entry.embedded {
-                    Text("这是应用包内的组件，建议随所属应用一起管理。").foregroundStyle(LensTheme.muted)
-                } else if entry.kind == .installer {
+                if entry.kind == .installer {
                     Text("按扩展名归类。磁盘映像和 XIP 归档不一定包含安装程序。").foregroundStyle(LensTheme.muted)
                 }
                 Divider()

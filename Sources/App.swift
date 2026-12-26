@@ -59,8 +59,9 @@ struct Disk {
 }
 
 // Finish the current batch before allowing a normal quit to interrupt staging.
-final class CleanupLifetime: NSObject, NSApplicationDelegate {
-    var moving = false
+final class CleanupLifetime: NSObject, NSApplicationDelegate, ObservableObject {
+    @Published var checking = false
+    @Published var moving = false
     private var quitting = false
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -139,11 +140,13 @@ struct Dashboard: View {
         let selectedRows = selection.items(in: rows)
         guard !running, !selectedRows.isEmpty else { return }
         result = nil
+        lifetime.checking = true
         activity = "正在核对"
         message = "检查占用与文件清单"
         DispatchQueue.global(qos: .userInitiated).async {
             let plan = try? CleanupPlan(rows: selectedRows, opened: FileID.opened())
             DispatchQueue.main.async {
+                lifetime.checking = false
                 activity = nil
                 if let plan {
                     pending = plan
@@ -206,6 +209,10 @@ struct Dashboard: View {
         .background(LensTheme.canvas)
         .tint(LensTheme.accent)
         .onAppear { if scanned == nil { refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SpaceLensCatalogChanged"))) { _ in
+            result = nil
+            refresh()
+        }
         .sheet(item: $pending) { plan in
             ConfirmCleanup(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan) })
         }

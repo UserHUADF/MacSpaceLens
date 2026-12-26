@@ -53,6 +53,8 @@ import Foundation
         try checkCleanup(in: fixture.appending(path: "cleanup"))
         let content = try Data(contentsOf: session)
         precondition(content == Data(repeating: 73, count: 8192))
+        try testRemovals(in: fixture.appending(path: "removal"))
+        try testUninstall(in: fixture.appending(path: "uninstall"))
         try testDiskWalker()
         try testFileKind()
         try await testCatalog(in: fixture.appending(path: "catalog"))

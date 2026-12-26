@@ -1,12 +1,33 @@
 import Foundation
 import SQLite3
 
+// Retain the identity captured during the scan, even after paging or filtering.
+struct DiskStamp: Hashable {
+    let id: FileID
+    let changed: Int64
+    let restricted: Bool
+
+    init(id: FileID, changed: Int64, restricted: Bool) {
+        self.id = id
+        self.changed = changed
+        self.restricted = restricted
+    }
+
+    init(_ info: stat) {
+        id = FileID(device: info.st_dev, inode: info.st_ino)
+        changed = Int64(info.st_ctimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_ctimespec.tv_nsec)
+        restricted = info.st_flags & UInt32(SF_DATALESS | SF_IMMUTABLE | SF_RESTRICTED | UF_IMMUTABLE) != 0 ||
+            (info.st_mode & S_IFMT == S_IFREG && info.st_nlink != 1)
+    }
+}
+
 struct CatalogEntry: Identifiable, Equatable {
     let path: String
     let kind: FileKind
     let bytes: Int64
     let modified: Int64
     let partial: Bool
+    let stamp: DiskStamp
     var title: String?
     var version: String?
     var identifier: String?
@@ -77,12 +98,13 @@ final class CatalogIndex: @unchecked Sendable {
         PRAGMA cache_size=-16384;
         CREATE TABLE folders(path TEXT NOT NULL);
         CREATE TABLE files(folder INTEGER, name TEXT, kind INTEGER, bytes INTEGER,
-                           modified INTEGER, partial INTEGER, title TEXT, version TEXT, identifier TEXT);
+                           modified INTEGER, partial INTEGER, title TEXT, version TEXT, identifier TEXT,
+                           device INTEGER, inode INTEGER, changed INTEGER, restricted INTEGER);
         CREATE INDEX bundles ON files(kind) WHERE kind > 0;
         """
         guard sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK,
               sqlite3_prepare_v2(db, "INSERT INTO folders VALUES (?)", -1, &addFolder, nil) == SQLITE_OK,
-              sqlite3_prepare_v2(db, "INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?)", -1, &addEntry, nil) == SQLITE_OK else {
+              sqlite3_prepare_v2(db, "INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &addEntry, nil) == SQLITE_OK else {
             throw Failure.storage
         }
     }
@@ -114,6 +136,10 @@ final class CatalogIndex: @unchecked Sendable {
         sqlite3_bind_text(addEntry, 7, item.title, -1, transient)
         sqlite3_bind_text(addEntry, 8, item.version, -1, transient)
         sqlite3_bind_text(addEntry, 9, item.identifier, -1, transient)
+        sqlite3_bind_int(addEntry, 10, item.stamp.id.device)
+        sqlite3_bind_int64(addEntry, 11, Int64(bitPattern: item.stamp.id.inode))
+        sqlite3_bind_int64(addEntry, 12, item.stamp.changed)
+        sqlite3_bind_int(addEntry, 13, item.stamp.restricted ? 1 : 0)
         guard sqlite3_step(addEntry) == SQLITE_DONE else { throw Failure.storage }
     }
 
@@ -133,9 +159,11 @@ final class CatalogIndex: @unchecked Sendable {
             } catch { failed = true }
         }
 
-        DiskWalker.walk(roots: roots, cancelled: { failed || Task.isCancelled }, visit: { path, size, date, directory, partial in
+        DiskWalker.walk(roots: roots, cancelled: { failed || Task.isCancelled }, visit: { path, size, info, partial in
+            let directory = info.st_mode & S_IFMT == S_IFDIR
             guard let kind = FileKind.classify(path: path, isDirectory: directory) else { return }
-            var item = CatalogEntry(path: path, kind: kind, bytes: size, modified: date, partial: partial)
+            var item = CatalogEntry(path: path, kind: kind, bytes: size,
+                                    modified: Int64(info.st_mtimespec.tv_sec), partial: partial, stamp: DiskStamp(info))
             if kind == .app {
                 let meta = AppMetadata(path: path)
                 item.title = meta.name
@@ -161,6 +189,60 @@ final class CatalogIndex: @unchecked Sendable {
         if !failed { flush() }
         if failed { throw Failure.storage }
         return status
+    }
+
+    // Update only our temporary index. Removing a bundle also invalidates its
+    // children. A trailing slash keeps similarly named siblings intact.
+    func discard(_ paths: [String], directories: [String]) throws -> CatalogProgress {
+        try lock.withLock {
+            func run(_ sql: String) throws {
+                guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Failure.storage }
+            }
+            func bindPaths(_ values: [String], _ sql: String) throws {
+                var insert: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &insert, nil) == SQLITE_OK else { throw Failure.storage }
+                defer { sqlite3_finalize(insert) }
+                for value in values {
+                    sqlite3_reset(insert)
+                    sqlite3_bind_text(insert, 1, value, -1, transient)
+                    guard sqlite3_step(insert) == SQLITE_DONE else { throw Failure.storage }
+                }
+            }
+            try run("""
+                BEGIN;
+                CREATE TEMP TABLE moved(path TEXT PRIMARY KEY) WITHOUT ROWID;
+                CREATE TEMP TABLE children(folder INTEGER PRIMARY KEY);
+                """)
+            try bindPaths(paths, "INSERT OR IGNORE INTO moved VALUES(?)")
+            try bindPaths(directories.map { $0 + "/" },
+                          "INSERT OR IGNORE INTO children SELECT rowid FROM folders WHERE instr(path, ?) = 1")
+            try run("""
+                DELETE FROM files WHERE folder IN children
+                   OR ((SELECT path FROM folders WHERE rowid = folder) || name) IN moved;
+                DROP TABLE children;
+                DROP TABLE moved;
+                COMMIT;
+                """)
+            var statement: OpaquePointer?
+            let sql = "SELECT count(*), coalesce(sum(kind = 1), 0), coalesce(sum(kind = 2), 0) FROM files"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw Failure.storage }
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW else { throw Failure.storage }
+            return CatalogProgress(total: Int(sqlite3_column_int64(statement, 0)),
+                                   applications: Int(sqlite3_column_int64(statement, 1)),
+                                   installers: Int(sqlite3_column_int64(statement, 2)))
+        }
+    }
+
+    func uniqueApplication(_ identifier: String) -> Bool {
+        lock.withLock {
+            var statement: OpaquePointer?
+            let sql = "SELECT count(*) FROM files WHERE kind > 0 AND kind = 1 AND identifier = ? COLLATE NOCASE"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_text(statement, 1, identifier, -1, transient)
+            return sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) == 1
+        }
     }
 
     // Fetch one extra item to know whether another page exists. No top-N cutoff.
@@ -196,7 +278,7 @@ final class CatalogIndex: @unchecked Sendable {
             let predicate = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
             let sql = """
             SELECT (SELECT path FROM folders WHERE rowid = folder) || name,
-                   kind, bytes, modified, partial, title, version, identifier
+                   kind, bytes, modified, partial, title, version, identifier, device, inode, changed, restricted
             FROM files \(predicate)
             ORDER BY \(query.sort.column), rowid
             LIMIT \(CatalogQuery.pageSize + 1) OFFSET \(max(0, query.page) * CatalogQuery.pageSize)
@@ -221,9 +303,13 @@ final class CatalogIndex: @unchecked Sendable {
                 try Task.checkCancellation()
                 guard result == SQLITE_ROW, let path = string(0),
                       let kind = FileKind(rawValue: Int(sqlite3_column_int(statement, 1))) else { throw Failure.storage }
+                let id = FileID(device: sqlite3_column_int(statement, 8),
+                                inode: UInt64(bitPattern: sqlite3_column_int64(statement, 9)))
+                let stamp = DiskStamp(id: id, changed: sqlite3_column_int64(statement, 10),
+                                      restricted: sqlite3_column_int(statement, 11) != 0)
                 items.append(CatalogEntry(path: path, kind: kind, bytes: sqlite3_column_int64(statement, 2),
                                           modified: sqlite3_column_int64(statement, 3),
-                                          partial: sqlite3_column_int(statement, 4) != 0,
+                                          partial: sqlite3_column_int(statement, 4) != 0, stamp: stamp,
                                           title: string(5), version: string(6), identifier: string(7)))
             }
         }

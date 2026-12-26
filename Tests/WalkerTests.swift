@@ -37,7 +37,9 @@ func testDiskWalker() throws {
     var order = [String]()
     var sizes = [String: Int64]()
     var issues = [String]()
-    DiskWalker.walk(roots: [root.path], cancelled: { false }, visit: { path, bytes, modified, directory, partial in
+    DiskWalker.walk(roots: [root.path], cancelled: { false }, visit: { path, bytes, info, partial in
+        let directory = info.st_mode & S_IFMT == S_IFDIR
+        let modified = Int64(info.st_mtimespec.tv_sec)
         precondition(!partial)
         precondition(getiopolicy_np(policy, IOPOL_SCOPE_THREAD) & IOPOL_MATERIALIZE_DATALESS_FILES_BASIC_MASK
                      == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
@@ -59,18 +61,18 @@ func testDiskWalker() throws {
 
     var visits = 0
     DiskWalker.walk(roots: [root.path, root.path + "/missing"], cancelled: { visits > 0 },
-                    visit: { _, _, _, _, _ in visits += 1 }, issue: { issues.append($0) })
+                    visit: { _, _, _, _ in visits += 1 }, issue: { issues.append($0) })
     precondition(visits == 1 && issues.isEmpty && getiopolicy_np(policy, IOPOL_SCOPE_THREAD) == before)
     let missing = root.path + "/missing"
     DiskWalker.walk(roots: [missing], cancelled: { false },
-                    visit: { _, _, _, _, _ in preconditionFailure("Missing root was visited") },
+                    visit: { _, _, _, _ in preconditionFailure("Missing root was visited") },
                     issue: { issues.append($0) })
     precondition(issues == [missing])
 
     // A symlink in an intermediate component must also block entry.
     let linkedRoot = root.path + "/cycle/.hidden"
     DiskWalker.walk(roots: [linkedRoot], cancelled: { false },
-                    visit: { _, _, _, _, _ in preconditionFailure("Followed a symbolic link") },
+                    visit: { _, _, _, _ in preconditionFailure("Followed a symbolic link") },
                     issue: { issues.append($0) })
     precondition(issues == [missing, linkedRoot])
 
@@ -79,7 +81,7 @@ func testDiskWalker() throws {
         defer { _ = chmod(contents.path, 0o700) }
         var partials = Set<String>()
         issues.removeAll()
-        DiskWalker.walk(roots: [root.path], cancelled: { false }, visit: { path, _, _, _, partial in
+        DiskWalker.walk(roots: [root.path], cancelled: { false }, visit: { path, _, _, partial in
             if partial { partials.insert(path) }
         }, issue: { issues.append($0) })
         precondition(issues == [contents.path])

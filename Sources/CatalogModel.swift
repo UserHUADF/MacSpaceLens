@@ -10,7 +10,51 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var hasNext = false
     @Published private(set) var searchFailed = false
     @Published var outdated = false
+    @Published private(set) var marked = [String: CatalogEntry]()
+    @Published var report: RemovalReport?
+    var completedIndex: CatalogIndex? { phase == .finished ? index : nil }
+
+    func mark(_ entry: CatalogEntry, checked: Bool, policy: RemovalPolicy = .current) {
+        if checked {
+            guard entry.kind != .app, policy.blocked(entry) == nil else { return }
+            marked[entry.path] = entry
+        } else {
+            marked.removeValue(forKey: entry.path)
+        }
+    }
+
+    func clearMarks() { marked.removeAll() }
+
+    func refreshAfterRemoval(_ result: RemovalReport, uninstall: Bool) async {
+        report = result
+        if !uninstall { clearMarks() }
+        guard !result.moved.isEmpty || result.recovery != nil else { return }
+        if uninstall {
+            marked = marked.filter { path, _ in
+                !result.moved.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
+            }
+        }
+        queryTask?.cancel()
+        current.page = 0
+        if phase == .finished, let index, result.recovery == nil,
+           let counts = try? await Task.detached(operation: {
+               try index.discard(result.moved, directories: result.directories)
+           }).value {
+            progress.total = counts.total
+            progress.applications = counts.applications
+            progress.installers = counts.installers
+            entries = []
+            hasNext = false
+            fetch()
+            return
+        }
+        scanTask?.cancel()
+        phase = .idle
+        start(roots: scanRoots)
+    }
+
     var running: Bool { phase == .scanning || phase == .stopping }
+    private var scanRoots = DiskWalker.localRoots
     private var index: CatalogIndex?
     private var scanTask: Task<Void, Never>?
     private var queryTask: Task<Void, Never>?
@@ -19,6 +63,7 @@ final class CatalogModel: ObservableObject {
 
     func start(roots: [String] = DiskWalker.localRoots) {
         guard !running else { return }
+        scanRoots = roots
         queryTask?.cancel()
         entries = []
         searching = false
@@ -45,11 +90,12 @@ final class CatalogModel: ObservableObject {
                 }
             }
             let stopped = Task.isCancelled
-            await self?.finish(result, stopped: stopped)
+            await self?.finish(result, stopped: stopped, from: store)
         }
     }
 
-    private func finish(_ result: CatalogProgress?, stopped: Bool) {
+    private func finish(_ result: CatalogProgress?, stopped: Bool, from store: CatalogIndex) {
+        guard index === store else { return }
         scanTask = nil
         guard let result else {
             queryTask?.cancel()
