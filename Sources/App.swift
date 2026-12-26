@@ -18,13 +18,19 @@ extension Grade {
     }
 }
 
-private func capacity(_ n: Int64) -> String {
+func capacity(_ n: Int64) -> String {
+    if n == 0 { return "0 B" }
     if n >= 1_000_000_000 { return String(format: "%.2f GB", Double(n) / 1e9) }
     if n >= 1_000_000 { return String(format: "%.1f MB", Double(n) / 1e6) }
     return ByteCountFormatter.string(fromByteCount: n, countStyle: .decimal)
 }
 
 extension Finding {
+    var lockReason: String {
+        if partial { return "统计不完整，已排除。" }
+        if grade == .keep { return "建议保留，请勿直接删除。" }
+        return "不适合批量清理，或暂无符合规则的文件。请参考下方建议。"
+    }
     var displaySize: String {
         if bytes == 0 && partial { return "未统计" }
         return (partial ? "≥ " : "") + capacity(bytes)
@@ -52,10 +58,28 @@ struct Disk {
     }
 }
 
+// Finish the current batch before allowing a normal quit to interrupt staging.
+final class CleanupLifetime: NSObject, NSApplicationDelegate {
+    var moving = false
+    private var quitting = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !moving { return .terminateNow }
+        quitting = true
+        return .terminateLater
+    }
+
+    func finish() {
+        moving = false
+        if quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+    }
+}
+
 @main struct SpaceLens: App {
+    @NSApplicationDelegateAdaptor(CleanupLifetime.self) private var lifetime
     var body: some Scene {
         Window("空间透镜", id: "main") {
-            Dashboard().frame(minWidth: 910, minHeight: 590)
+            Dashboard(lifetime: lifetime).frame(minWidth: 910, minHeight: 590)
         }
         .defaultSize(width: 1060, height: 706)
         .windowResizability(.contentMinSize)
@@ -64,12 +88,18 @@ struct Disk {
 }
 
 struct Dashboard: View {
+    let lifetime: CleanupLifetime
     @State private var rows = [Finding]()
     @State private var grade: Grade?
     @State private var selected: String?
     @State private var query = ""
     @State private var disk = Disk()
-    @State private var running = false
+    @State private var selection = Selection()
+    @State private var pending: CleanupPlan?
+    @State private var activity: String?
+    @State private var result: CleanupResult?
+    @State private var errorText: String?
+    private var running: Bool { activity != nil || pending != nil }
     @State private var message = "准备扫描"
     @State private var scanned: Date?
     @State private var showInfo = false
@@ -87,7 +117,7 @@ struct Dashboard: View {
 
     private func refresh() {
         guard !running else { return }
-        running = true
+        activity = "正在扫描"
         message = "正在读取目录"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Scanner.scan(home: FileManager.default.homeDirectoryForCurrentUser,
@@ -96,9 +126,60 @@ struct Dashboard: View {
             }
             DispatchQueue.main.async {
                 rows = result
+                selection.update(result)
                 disk = Disk()
                 scanned = Date()
-                running = false
+                activity = nil
+            }
+        }
+    }
+
+    private func previewCleanup() {
+        let selectedRows = selection.items(in: rows)
+        guard !running, !selectedRows.isEmpty else { return }
+        result = nil
+        activity = "正在核对"
+        message = "检查占用与文件清单"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let plan = try? CleanupPlan(rows: selectedRows, opened: FileID.opened())
+            DispatchQueue.main.async {
+                activity = nil
+                if let plan {
+                    pending = plan
+                } else {
+                    errorText = "无法检查文件占用，未移动任何文件。请稍后重试。"
+                }
+            }
+        }
+    }
+
+    private func confirm(_ plan: CleanupPlan) {
+        guard pending?.id == plan.id, plan.count > 0, activity == nil else { return }
+        pending = nil
+        lifetime.moving = true
+        activity = "正在清理"
+        message = "复查后移到废纸篓"
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let opened = try? FileID.opened() else {
+                DispatchQueue.main.async {
+                    activity = nil
+                    lifetime.finish()
+                    errorText = "无法复核文件占用，未移动任何文件。请稍后重试。"
+                }
+                return
+            }
+            let parent = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support")
+            let report = plan.execute(stagingParent: parent, opened: opened, progress: { done, total in
+                DispatchQueue.main.async { message = "已核对 \(done) / \(total) 个文件" }
+            }) { batch in
+                try FileManager.default.trashItem(at: batch, resultingItemURL: nil)
+            }
+            DispatchQueue.main.async {
+                lifetime.finish()
+                result = report
+                activity = nil
+                selection.clear()
+                refresh()
             }
         }
     }
@@ -110,8 +191,8 @@ struct Dashboard: View {
                     .resizable().frame(width: 48, height: 48)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("磁盘占用").font(.system(size: 22, weight: .bold))
-                    if running {
-                        Text("正在扫描  ·  " + message).lineLimit(1).foregroundStyle(mint)
+                    if let activity {
+                        Text(activity + "  ·  " + message).lineLimit(1).foregroundStyle(mint)
                     } else if let scanned {
                         Text("已检查 \(rows.count) 项  ·  " + scanned.formatted(date: .omitted, time: .standard))
                             .foregroundStyle(.white.opacity(0.72))
@@ -134,7 +215,7 @@ struct Dashboard: View {
                     }
                 }.padding(.trailing, 12)
                 Button(action: refresh) {
-                    Label(running ? "扫描中" : "重新扫描", systemImage: "arrow.clockwise")
+                    Label("重新扫描", systemImage: "arrow.clockwise")
                         .fontWeight(.medium).padding(.horizontal, 13).padding(.vertical, 9)
                         .foregroundStyle(ink).background(mint, in: RoundedRectangle(cornerRadius: 8))
                 }.buttonStyle(.plain).disabled(running).keyboardShortcut("r")
@@ -154,6 +235,10 @@ struct Dashboard: View {
                 }.padding(9).frame(maxWidth: 205).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
             }.padding(.horizontal, 18).padding(.vertical, 12)
             Divider()
+            if let result {
+                ResultBanner(result: result) { self.result = nil }
+                Divider()
+            }
             if running && rows.isEmpty {
                 VStack(spacing: 18) {
                     ProgressView()
@@ -164,7 +249,7 @@ struct Dashboard: View {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
                         HStack {
-                            Text("来源  ·  \(visible.count)")
+                            Text("选择    来源  ·  \(visible.count)")
                             Spacer()
                             Text("占用 ↓").frame(width: 96, alignment: .trailing)
                             Text("清理建议").frame(width: 100)
@@ -172,22 +257,37 @@ struct Dashboard: View {
                         ScrollView {
                             LazyVStack(spacing: 2) {
                                 ForEach(visible) { row in
-                                    Button { selected = row.id } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: row.icon).font(.system(size: 16))
-                                                .foregroundStyle(Color.teal).frame(width: 29)
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(row.name).lineLimit(1).fontWeight(.medium)
-                                                Text(row.category).font(.caption).foregroundStyle(.secondary)
-                                            }
-                                            Spacer(minLength: 0)
-                                            Text(row.displaySize).monospacedDigit().frame(width: 96, alignment: .trailing)
-                                            Label(row.grade.rawValue, systemImage: row.grade.icon)
-                                                .font(.callout).foregroundStyle(row.grade.tint).frame(width: 92)
+                                    HStack(spacing: 8) {
+                                        if row.canClean {
+                                            Toggle(row.name, isOn: Binding(
+                                                get: { selection.ids.contains(row.id) },
+                                                set: { checked in
+                                                    if selection.ids.contains(row.id) != checked { selection.toggle(row) }
+                                                }
+                                            )).toggleStyle(.checkbox).labelsHidden().tint(.teal)
+                                                .accessibilityLabel("选择" + row.name)
+                                                .help("可处理 " + capacity(row.eligibleBytes))
+                                                .disabled(running)
+                                        } else {
+                                            Image(systemName: "lock.fill").font(.caption).foregroundStyle(.tertiary)
+                                                .frame(width: 15).help(row.lockReason)
                                         }
-                                        .padding(.horizontal, 12).frame(height: 53).contentShape(Rectangle())
+                                        Button { selected = row.id } label: {
+                                            HStack(spacing: 9) {
+                                                Image(systemName: row.icon).font(.system(size: 16))
+                                                    .foregroundStyle(Color.teal).frame(width: 24)
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(row.name).lineLimit(1).fontWeight(.medium)
+                                                    Text(row.category).font(.caption).foregroundStyle(.secondary)
+                                                }
+                                                Spacer(minLength: 0)
+                                                Text(row.displaySize).monospacedDigit().frame(width: 96, alignment: .trailing)
+                                                Label(row.grade.rawValue, systemImage: row.grade.icon)
+                                                    .font(.callout).foregroundStyle(row.grade.tint).frame(width: 92)
+                                            }.frame(height: 53).contentShape(Rectangle())
+                                        }.buttonStyle(.plain).help(row.name)
+                                    }.padding(.horizontal, 12)
                                         .background(row.id == item.id ? Color.teal.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                                    }.buttonStyle(.plain).help(row.name)
                                 }
                             }.padding(.horizontal, 10).padding(.bottom, 8)
                         }.id((grade?.rawValue ?? "") + query)
@@ -203,18 +303,49 @@ struct Dashboard: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider()
+            cleanupBar
+            Divider()
             HStack {
-                Label("本机只读扫描，不自动删除文件", systemImage: "lock.shield")
+                Label("确认后移至废纸篓，不会自动清空", systemImage: "lock.shield")
                 Spacer()
                 Text("仅统计常见目录  ·  \(rows.filter(\.partial).count) 项未完整统计")
                 Button("统计说明") { showInfo.toggle() }.buttonStyle(.link)
                     .popover(isPresented: $showInfo) {
-                        Text("上方可用空间取自系统数据卷。明细按已分配的磁盘块计算，跳过符号链接并对硬链接去重。APFS 克隆可共享数据，清理后实际释放量可能更少。\n\n只检查常见的磁盘占用，范围与系统设置的“系统数据”不完全相同。扫描只读取文件元数据。未授权目录、聊天容器和未命中规则的位置可能没有统计。建议清理的容量仅供参考。")
+                        Text("上方可用空间取自系统数据卷。明细按已分配的磁盘块计算，跳过符号链接并对硬链接去重。APFS 克隆可共享数据，清理后实际释放量可能更少。\n\n只检查常见的磁盘占用，范围与系统设置的“系统数据”不完全相同。扫描只读取文件元数据。未授权目录、聊天容器和未命中规则的位置可能没有统计。顶部分类显示目录总占用。底部已选容量只统计符合规则的文件，核对时会排除正在使用的文件。")
                             .frame(width: 320).fixedSize(horizontal: false, vertical: true).padding()
                     }
             }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).frame(height: 37)
         }.background(Color(nsColor: .windowBackgroundColor))
             .onAppear { if scanned == nil { refresh() } }
+            .sheet(item: $pending) { plan in
+                ConfirmCleanup(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan) })
+            }
+            .alert("清理未执行", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+                Button("知道了") { errorText = nil }
+            } message: { Text(errorText ?? "") }
+    }
+
+    private var cleanupBar: some View {
+        let chosen = selection.items(in: rows)
+        let hidden = chosen.count - selection.items(in: visible).count
+        let bytes = chosen.reduce(Int64(0)) { $0 + $1.eligibleBytes }
+        return HStack(spacing: 15) {
+            Button("仅选建议项") { selection.recommended(rows) }
+            Button("取消全选") { selection.clear() }.disabled(chosen.isEmpty)
+            if hidden > 0 {
+                Text("含筛选外 \(hidden) 项").foregroundStyle(.orange).font(.callout)
+            }
+            Spacer(minLength: 0)
+            if activity != nil { ProgressView().controlSize(.small) }
+            Text("已选 \(chosen.count) 项").foregroundStyle(.secondary)
+            Text(capacity(bytes)).font(.system(size: 17, weight: .semibold, design: .rounded))
+            Button(action: previewCleanup) {
+                Label("一键清理", systemImage: "trash").fontWeight(.semibold)
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+            }.controlSize(.large).buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.02, green: 0.47, blue: 0.44))
+                .disabled(chosen.isEmpty).help("预览清单，确认后移至废纸篓")
+        }.disabled(running).padding(.horizontal, 20).frame(height: 62)
     }
 
     private func filter(_ choice: Grade?) -> some View {
@@ -252,7 +383,12 @@ struct Inspector: View {
                     Label("未完整统计", systemImage: "info.circle").foregroundStyle(.secondary)
                 }
                 Divider()
-                section("能否删除", item.grade.permission)
+                if item.canClean {
+                    section("能否删除", item.grade.permission)
+                    section("可勾选范围", "\(item.files.count) 个候选文件，约 \(capacity(item.eligibleBytes))。核对时排除占用项。")
+                } else {
+                    section("为何未开放勾选", item.lockReason)
+                }
                 section("清理影响", item.reason)
                 section("建议操作", item.action)
                 Divider()

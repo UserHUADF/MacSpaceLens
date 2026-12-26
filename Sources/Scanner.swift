@@ -2,11 +2,6 @@ import Foundation
 import Darwin
 
 enum Scanner {
-    private struct FileID: Hashable {
-        let device: dev_t
-        let inode: ino_t
-    }
-
     // Open only directories. O_NOFOLLOW_ANY rejects symlinks in every path component.
     private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
@@ -65,7 +60,8 @@ enum Scanner {
 
         // st_blocks reports allocated 512-byte blocks, including sparse files.
         // APFS clones may still share physical blocks across distinct inodes.
-        func measure(_ fd: Int32, device: dev_t) -> Int64 {
+        func measure(_ fd: Int32, device: dev_t, prefix: String = "",
+                     visit: ((String, stat) -> Void)?) -> Int64 {
             var total: Int64 = 0
             entries(fd) { name in
                 var info = stat()
@@ -78,13 +74,15 @@ enum Scanner {
                 case S_IFDIR:
                     let child = openat(fd, name, flags)
                     if child >= 0 {
-                        total += self.measure(child, device: device)
+                        let path = visit == nil ? "" : prefix + String(cString: name) + "/"
+                        total += self.measure(child, device: device, prefix: path, visit: visit)
                     } else if errno != ENOENT { self.partial = true }
                 case S_IFREG:
                     if info.st_nlink > 1 {
                         let key = FileID(device: info.st_dev, inode: info.st_ino)
                         if !self.links.insert(key).inserted { return }
                     }
+                    visit?(prefix + String(cString: name), info)
                 default:
                     return
                 }
@@ -104,7 +102,9 @@ enum Scanner {
         let developer = library.appending(path: "Developer")
 
         func add(_ title: String, _ category: String, _ grade: Grade, _ urls: [URL],
-                 _ reason: String, _ action: String, minimum: Int64 = 0) {
+                 _ reason: String, _ action: String, minimum: Int64 = 0, rule: CleanupRule? = nil) {
+            let matches = rule?.matcher()
+            var files = [CacheFile]()
             var incomplete = false
             var paths = [URL]()
             var size: Int64 = 0
@@ -124,13 +124,23 @@ enum Scanner {
                     meter.partial = true
                     continue
                 }
-                size += meter.measure(fd, device: info.st_dev)
+                if let matches, info.st_uid == getuid() {
+                    size += meter.measure(fd, device: info.st_dev) { relative, file in
+                        if matches(relative, file) {
+                            files.append(CacheFile(url: url.appending(path: relative, directoryHint: .notDirectory), info: file))
+                        }
+                    }
+                } else {
+                    size += meter.measure(fd, device: info.st_dev, visit: nil)
+                }
             }
             guard size > minimum || incomplete else { return }
-            let status: Grade = incomplete && grade == .clean ? .review : grade
+            let noCandidates = grade == .clean && files.isEmpty && !incomplete
+            let status: Grade = grade == .clean && (incomplete || noCandidates) ? .review : grade
             findings.append(Finding(id: category + "/" + title, name: title, category: category,
                                     grade: status, bytes: size, paths: paths, reason: reason,
-                                    action: action, partial: incomplete))
+                                    action: noCandidates ? "暂无符合条件的缓存，建议保留并稍后重新扫描。" : action,
+                                    partial: incomplete, files: incomplete ? [] : files))
         }
 
         for (name, path) in [("Chrome", "Google/Chrome"), ("Microsoft Edge", "Microsoft Edge"),
@@ -141,7 +151,7 @@ enum Scanner {
                 ["Cache", "Code Cache"].map { browser.appending(path: profile + "/" + $0) }
             }
             add(name + " 网页缓存", "应用缓存", .clean, dirs,
-                "网页资源会重新下载，首次加载稍慢。", "在浏览器中仅清除缓存的图片和文件，保留 Cookie、密码和历史。")
+                "网页资源会重新下载，首次加载稍慢。", "在浏览器中仅清除缓存的图片和文件，保留 Cookie、密码和历史。", rule: .web)
         }
 
         let jetBrains = caches.appending(path: "JetBrains")
@@ -149,20 +159,20 @@ enum Scanner {
             ["index", "caches"].map { jetBrains.appending(path: version + "/" + $0) }
         }
         add("JetBrains 索引与缓存", "开发工具", .clean, indexes,
-            "重建索引会短暂影响代码补全。", "在 IDE 的 File → Invalidate Caches 中操作，保留 Local History。")
+            "重建索引会短暂影响代码补全。", "在 IDE 的 File → Invalidate Caches 中操作，保留 Local History。", rule: .indexes)
         add("Go 编译缓存", "开发工具", .clean, [caches.appending(path: "go-build")],
-            "下次编译需要重新构建。", "等待编译结束后用 Go 自带的缓存管理命令处理。")
+            "下次编译需要重新构建。", "等待编译结束后用 Go 自带的缓存管理命令处理。", rule: .go)
         add("Python 字节码", "开发工具", .clean, ["Python", "com.apple.python"].map { caches.appending(path: $0) },
-            "Python 会重新编译有源文件的模块。", "退出 Python 后仅处理可由源码生成的字节码，保留虚拟环境。")
+            "Python 会重新编译有源文件的模块。", "退出 Python 后仅处理可由源码生成的字节码，保留虚拟环境。", rule: .python)
         add("npm 下载缓存", "开发工具", .clean, [home.appending(path: ".npm/_cacache")],
-            "下次安装依赖可能需要联网。", "结束安装任务后用 npm 自带的缓存管理命令处理。")
+            "下次安装依赖可能需要联网。", "结束安装任务后用 npm 自带的缓存管理命令处理。", rule: .npm)
         add("pip 下载缓存", "开发工具", .clean, ["http", "http-v2"].map { caches.appending(path: "pip/" + $0) },
-            "再次安装时会重新下载。", "确认能联网并能访问原软件源后，用 pip 管理缓存。")
+            "再次安装时会重新下载。", "确认能联网并能访问原软件源后，用 pip 管理缓存。", rule: .pip)
         add("pnpm 元数据缓存", "开发工具", .clean,
             ["pnpm/v11/metadata", "pnpm/v11/metadata-full", "pnpm/metadata-v1.3"].map { caches.appending(path: $0) },
-            "再次安装软件包时会重新请求版本信息。", "确认没有安装任务，保留 pnpm 的 store 依赖仓库。")
+            "再次安装软件包时会重新请求版本信息。", "确认没有安装任务，保留 pnpm 的 store 依赖仓库。", rule: .pnpm)
         add("Homebrew 下载包", "开发工具", .review, [caches.appending(path: "Homebrew/downloads")],
-            "可能含不便重新下载的旧版安装包。", "用 Homebrew 预览可清理项，确认无需离线安装后再处理。")
+            "可能含不便重新下载的旧版安装包。", "用 Homebrew 预览可清理项，确认无需离线安装后再处理。", rule: .homebrew)
 
         for name in ["Notion", "Orca", "Antigravity", "Code", "Cursor", "Claude", "Codex", "Steam"] {
             var roots = [support.appending(path: name)]
@@ -181,7 +191,7 @@ enum Scanner {
                 ["Cache", "Code Cache", "GPUCache"].map { root.appending(path: $0) }
             }
             add(name + " 界面缓存", "应用缓存", .clean, dirs,
-                "界面资源会重新生成。", "先保存工作并完全退出应用，只处理列出的缓存目录。", minimum: 5_000_000)
+                "界面资源会重新生成。", "先保存工作并完全退出应用，只处理列出的缓存目录。", minimum: 5_000_000, rule: .web)
         }
 
         // These roots were split above. Never count the parent alongside its children.
@@ -201,7 +211,7 @@ enum Scanner {
         }
 
         add("Xcode 构建目录", "开发工具", .review, [developer.appending(path: "Xcode/DerivedData")],
-            "含构建产物、索引和包依赖，可能有本地修改。", "在 Xcode 的 Product → Clean Build Folder 中按项目处理。")
+            "含构建产物、索引和包依赖，可能有本地修改。", "仅处理索引、模块缓存及编译中间文件，保留包依赖和产品。", rule: .xcode)
         add("真机调试支持文件", "开发工具", .review,
             ["iOS", "watchOS", "tvOS"].map { developer.appending(path: "Xcode/" + $0 + " DeviceSupport") },
             "再次调试相应系统时可能需要重新准备设备。", "根据仍在使用的设备版本检查旧调试符号。")
@@ -213,6 +223,11 @@ enum Scanner {
             "多个项目可能共用同一份依赖。", "如需整理，使用 pnpm 的仓库管理功能，保留整个项目环境。")
         add("本地运行时与工具资源", "开发工具", .keep, [home.appending(path: ".cache")],
             "可能含运行环境、模型和离线依赖。", "先确认具体工具，再在对应应用中管理，避免整目录移除。")
+        let pending = meter.names(support).filter {
+            $0.hasPrefix("空间透镜-") && UUID(uuidString: String($0.dropFirst("空间透镜-".count))) != nil
+        }
+        add("未完成的清理暂存", "应用数据", .keep, pending.map { support.appending(path: $0) },
+            "这些文件可能来自一次中断或未能完成的清理。", "在访达中检查暂存文件，按目录结构找回需要的文件。")
         add("Codex 会话记录", "应用数据", .keep, [home.appending(path: ".codex/sessions")],
             "包含对话和任务历史。", "保留需要追溯的会话，优先通过 Codex 管理。")
         add("Claude 虚拟机资源", "应用数据", .keep,
@@ -223,7 +238,7 @@ enum Scanner {
         add("Notion 离线缓存", "应用数据", .review, [support.appending(path: "Notion/Partitions/notion/Service Worker/CacheStorage")],
             "离线资源可能需要重新同步。", "确认文档已同步，再通过 Notion 的帮助菜单处理本地缓存。")
         add("应用日志", "应用数据", .review, [library.appending(path: "Logs")],
-            "日志可用于排查异常。", "仅检查已解决问题对应的旧日志，保留正在使用的日志。")
+            "日志可用于排查异常。", "一键清理只处理七天前的旧日志，保留近期与正在使用的日志。", rule: .logs)
 
         let assets = systemRoot.appending(path: "System/Volumes/Data/System/Library/AssetsV2")
         let resources = meter.names(assets)
@@ -258,11 +273,11 @@ enum Scanner {
             }) { rust.append(target) }
         }
         add("临时 Go 编译缓存", "临时文件", .clean, go,
-            "已识别 Go 编译缓存分片。", "确认编译任务已结束，仅核查列出的缓存目录，保留上级项目。")
+            "已识别 Go 编译缓存分片。", "确认编译任务已结束，仅核查列出的缓存目录，保留上级项目。", rule: .go)
         add("临时 Swift 模块", "临时文件", .review, swift,
-            "已识别模块文件，可能仍有构建任务在使用。", "确认任务已结束，并核实模块能从源码重新生成。")
+            "已识别模块文件，可能仍有构建任务在使用。", "确认任务已结束，并核实模块能从源码重新生成。", rule: .swift)
         add("临时 Rust 构建产物", "临时文件", .review, rust,
-            "包含 Cargo 构建记录及可能需要保留的可执行文件。", "确认成果已保存后，在对应项目中用 Cargo 管理。")
+            "包含 Cargo 构建记录及可能需要保留的可执行文件。", "只处理调试版增量编译缓存，保留可执行文件、源码和发布产物。", rule: .cargo)
 
         // Other apps' protected containers may trigger a macOS privacy prompt on access.
         let containers = library.appending(path: "Containers")

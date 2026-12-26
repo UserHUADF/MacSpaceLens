@@ -24,4 +24,7 @@ struct Finding: Identifiable {
     let reason: String
     let action: String
     let partial: Bool
+    var files: [CacheFile] = []
+    var eligibleBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
+    var canClean: Bool { grade != .keep && !partial && !files.isEmpty }
 }
