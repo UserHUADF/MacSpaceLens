@@ -4,9 +4,9 @@ import AppKit
 extension Grade {
     var tint: Color {
         switch self {
-        case .clean: return Color(nsColor: .systemTeal)
-        case .review: return .orange
-        case .keep: return .secondary
+        case .clean: return LensTheme.accent
+        case .review: return LensTheme.amber
+        case .keep: return LensTheme.muted
         }
     }
     var icon: String {
@@ -63,6 +63,8 @@ final class CleanupLifetime: NSObject, NSApplicationDelegate {
     var moving = false
     private var quitting = false
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if !moving { return .terminateNow }
         quitting = true
@@ -79,9 +81,9 @@ final class CleanupLifetime: NSObject, NSApplicationDelegate {
     @NSApplicationDelegateAdaptor(CleanupLifetime.self) private var lifetime
     var body: some Scene {
         Window("空间透镜", id: "main") {
-            Dashboard(lifetime: lifetime).frame(minWidth: 910, minHeight: 590)
+            MainWindow(lifetime: lifetime).frame(minWidth: 1066, minHeight: 635)
         }
-        .defaultSize(width: 1060, height: 706)
+        .defaultSize(width: 1190, height: 770)
         .windowResizability(.contentMinSize)
         .commands { CommandGroup(replacing: .newItem) { } }
     }
@@ -93,7 +95,6 @@ struct Dashboard: View {
     @State private var grade: Grade?
     @State private var selected: String?
     @State private var query = ""
-    @State private var disk = Disk()
     @State private var selection = Selection()
     @State private var pending: CleanupPlan?
     @State private var activity: String?
@@ -103,8 +104,8 @@ struct Dashboard: View {
     @State private var message = "准备扫描"
     @State private var scanned: Date?
     @State private var showInfo = false
-    private let ink = Color(red: 0.055, green: 0.155, blue: 0.208)
-    private let mint = Color(red: 0.38, green: 0.94, blue: 0.81)
+    @FocusState private var editing: Bool
+    @Environment(\.isEnabled) private var active
     private var visible: [Finding] {
         rows.filter { row in
             (grade == nil || row.grade == grade) &&
@@ -127,9 +128,9 @@ struct Dashboard: View {
             DispatchQueue.main.async {
                 rows = result
                 selection.update(result)
-                disk = Disk()
                 scanned = Date()
                 activity = nil
+                NotificationCenter.default.post(name: Notification.Name("SpaceLensDiskDidRefresh"), object: nil)
             }
         }
     }
@@ -179,6 +180,9 @@ struct Dashboard: View {
                 result = report
                 activity = nil
                 selection.clear()
+                if report.moved > 0 {
+                    NotificationCenter.default.post(name: Notification.Name("SpaceLensFilesMoved"), object: nil)
+                }
                 refresh()
             }
         }
@@ -186,170 +190,93 @@ struct Dashboard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable().frame(width: 48, height: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("磁盘占用").font(.system(size: 22, weight: .bold))
-                    if let activity {
-                        Text(activity + "  ·  " + message).lineLimit(1).foregroundStyle(mint)
-                    } else if let scanned {
-                        Text("已检查 \(rows.count) 项  ·  " + scanned.formatted(date: .omitted, time: .standard))
-                            .foregroundStyle(.white.opacity(0.72))
-                    }
+            VStack(spacing: 16) {
+                header
+                filters
+                if let result {
+                    ResultBanner(result: result) { self.result = nil }
+                        .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 12))
                 }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 7) {
-                    if disk.total > 0 {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("可用").foregroundStyle(.white.opacity(0.75))
-                            Text(capacity(disk.available)).font(.system(size: 18, weight: .semibold, design: .rounded))
-                            Text("/  " + capacity(disk.total)).foregroundStyle(.white.opacity(0.75))
-                        }
-                        GeometryReader { proxy in
-                            Capsule().fill(mint).overlay(alignment: .leading) {
-                                Capsule().fill(Color.white.opacity(0.36)).background(ink)
-                                    .frame(width: proxy.size.width * (1 - Double(disk.available) / Double(disk.total)))
-                            }.clipShape(Capsule())
-                        }.frame(width: 215, height: 6)
-                    }
-                }.padding(.trailing, 12)
-                Button(action: refresh) {
-                    Label("重新扫描", systemImage: "arrow.clockwise")
-                        .fontWeight(.medium).padding(.horizontal, 13).padding(.vertical, 9)
-                        .foregroundStyle(ink).background(mint, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).disabled(running).keyboardShortcut("r")
-            }.foregroundStyle(.white).padding(.horizontal, 22).frame(height: 87).background(ink)
-
-            HStack(spacing: 8) {
-                filter(nil)
-                ForEach(Grade.allCases, id: \.self) { filter($0) }
-                Spacer(minLength: 6)
-                HStack {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索应用或分类", text: $query).textFieldStyle(.plain)
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                }.padding(9).frame(maxWidth: 205).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-            }.padding(.horizontal, 18).padding(.vertical, 12)
-            Divider()
-            if let result {
-                ResultBanner(result: result) { self.result = nil }
-                Divider()
+                content
             }
-            if running && rows.isEmpty {
-                VStack(spacing: 18) {
-                    ProgressView()
-                    Text("正在统计 " + message).foregroundStyle(.secondary)
-                    Text("仅在本机读取文件大小和目录信息").font(.callout).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let item = current {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text("选择    来源  ·  \(visible.count)")
-                            Spacer()
-                            Text("占用 ↓").frame(width: 96, alignment: .trailing)
-                            Text("清理建议").frame(width: 100)
-                        }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 22).frame(height: 32)
-                        ScrollView {
-                            LazyVStack(spacing: 2) {
-                                ForEach(visible) { row in
-                                    HStack(spacing: 8) {
-                                        if row.canClean {
-                                            Toggle(row.name, isOn: Binding(
-                                                get: { selection.ids.contains(row.id) },
-                                                set: { checked in
-                                                    if selection.ids.contains(row.id) != checked { selection.toggle(row) }
-                                                }
-                                            )).toggleStyle(.checkbox).labelsHidden().tint(.teal)
-                                                .accessibilityLabel("选择" + row.name)
-                                                .help("可处理 " + capacity(row.eligibleBytes))
-                                                .disabled(running)
-                                        } else {
-                                            Image(systemName: "lock.fill").font(.caption).foregroundStyle(.tertiary)
-                                                .frame(width: 15).help(row.lockReason)
-                                        }
-                                        Button { selected = row.id } label: {
-                                            HStack(spacing: 9) {
-                                                Image(systemName: row.icon).font(.system(size: 16))
-                                                    .foregroundStyle(Color.teal).frame(width: 24)
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(row.name).lineLimit(1).fontWeight(.medium)
-                                                    Text(row.category).font(.caption).foregroundStyle(.secondary)
-                                                }
-                                                Spacer(minLength: 0)
-                                                Text(row.displaySize).monospacedDigit().frame(width: 96, alignment: .trailing)
-                                                Label(row.grade.rawValue, systemImage: row.grade.icon)
-                                                    .font(.callout).foregroundStyle(row.grade.tint).frame(width: 92)
-                                            }.frame(height: 53).contentShape(Rectangle())
-                                        }.buttonStyle(.plain).help(row.name)
-                                    }.padding(.horizontal, 12)
-                                        .background(row.id == item.id ? Color.teal.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                                }
-                            }.padding(.horizontal, 10).padding(.bottom, 8)
-                        }.id((grade?.rawValue ?? "") + query)
-                    }.frame(maxWidth: .infinity)
-                    Divider()
-                    Inspector(item: item).id(item.id)
-                        .frame(minWidth: 338, idealWidth: 360, maxWidth: 405)
-                        .background(Color(nsColor: .controlBackgroundColor))
-                }
-            } else {
-                ContentUnavailableView("没有匹配的项目", systemImage: "magnifyingglass",
-                                       description: Text("试试其他分类或关键词，也可以重新扫描。"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            .padding(.horizontal, 24).padding(.vertical, 20)
             Divider()
             cleanupBar
-            Divider()
-            HStack {
-                Label("确认后移至废纸篓，不会自动清空", systemImage: "lock.shield")
-                Spacer()
-                Text("仅统计常见目录  ·  \(rows.filter(\.partial).count) 项未完整统计")
-                Button("统计说明") { showInfo.toggle() }.buttonStyle(.link)
-                    .popover(isPresented: $showInfo) {
-                        Text("上方可用空间取自系统数据卷。明细按已分配的磁盘块计算，跳过符号链接并对硬链接去重。APFS 克隆可共享数据，清理后实际释放量可能更少。\n\n只检查常见的磁盘占用，范围与系统设置的“系统数据”不完全相同。扫描只读取文件元数据。未授权目录、聊天容器和未命中规则的位置可能没有统计。顶部分类显示目录总占用。底部已选容量只统计符合规则的文件，核对时会排除正在使用的文件。")
-                            .frame(width: 320).fixedSize(horizontal: false, vertical: true).padding()
-                    }
-            }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).frame(height: 37)
-        }.background(Color(nsColor: .windowBackgroundColor))
-            .onAppear { if scanned == nil { refresh() } }
-            .sheet(item: $pending) { plan in
-                ConfirmCleanup(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan) })
-            }
-            .alert("清理未执行", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
-                Button("知道了") { errorText = nil }
-            } message: { Text(errorText ?? "") }
+        }
+        .background(LensTheme.canvas)
+        .tint(LensTheme.accent)
+        .onAppear { if scanned == nil { refresh() } }
+        .sheet(item: $pending) { plan in
+            ConfirmCleanup(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan) })
+        }
+        .alert("清理未执行", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+            Button("知道了") { errorText = nil }
+        } message: { Text(errorText ?? "") }
     }
 
-    private var cleanupBar: some View {
-        let chosen = selection.items(in: rows)
-        let hidden = chosen.count - selection.items(in: visible).count
-        let bytes = chosen.reduce(Int64(0)) { $0 + $1.eligibleBytes }
-        return HStack(spacing: 15) {
-            Button("仅选建议项") { selection.recommended(rows) }
-            Button("取消全选") { selection.clear() }.disabled(chosen.isEmpty)
-            if hidden > 0 {
-                Text("含筛选外 \(hidden) 项").foregroundStyle(.orange).font(.callout)
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("空间清理").font(.system(size: 22, weight: .bold))
+                HStack(spacing: 8) {
+                    if let activity {
+                        if rows.isEmpty {
+                            Text("正在扫描常见目录")
+                        } else {
+                            ProgressView().controlSize(.small)
+                            Text(activity + "  ·  " + message).lineLimit(1)
+                        }
+                    } else if let scanned {
+                        let incomplete = rows.filter(\.partial).count
+                        Text("已扫描 \(rows.count) 项")
+                        if incomplete > 0 { Text("·  \(incomplete) 项未完整统计") }
+                        Text("·  " + scanned.formatted(date: .omitted, time: .standard))
+                        Button("统计说明") { showInfo.toggle() }
+                            .buttonStyle(.link).foregroundStyle(LensTheme.accent)
+                            .popover(isPresented: $showInfo) {
+                                Text("仅检查常见目录，范围与系统设置的“系统数据”不完全相同。扫描只读取文件元数据。未授权目录、聊天容器和未命中规则的位置可能没有统计。\n\n分类容量和目录占用按已分配的磁盘块计算，跳过符号链接并对硬链接去重。≥ 表示部分位置未统计。底部仅汇总勾选项中符合规则的文件，核对时会排除占用项。\n\n侧栏的可用空间取自系统数据卷。APFS 克隆可共享数据，实际释放量可能更少。")
+                                    .frame(width: 320).fixedSize(horizontal: false, vertical: true).padding()
+                            }
+                    }
+                }.font(.callout).foregroundStyle(LensTheme.muted)
             }
+            Spacer()
+            Button(action: refresh) {
+                Label("重新扫描", systemImage: "arrow.clockwise").fontWeight(.medium)
+            }.controlSize(.large).keyboardShortcut(active ? KeyboardShortcut("r") : nil).disabled(running)
+        }
+    }
+
+    private var filters: some View {
+        HStack(spacing: 12) {
+            Text("目录占用").font(.callout).foregroundStyle(LensTheme.muted)
+            HStack(spacing: 2) {
+                filter(nil)
+                ForEach(Grade.allCases, id: \.self) { filter($0) }
+            }.padding(3).background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 10))
+                .layoutPriority(1)
             Spacer(minLength: 0)
-            if activity != nil { ProgressView().controlSize(.small) }
-            Text("已选 \(chosen.count) 项").foregroundStyle(.secondary)
-            Text(capacity(bytes)).font(.system(size: 17, weight: .semibold, design: .rounded))
-            Button(action: previewCleanup) {
-                Label("一键清理", systemImage: "trash").fontWeight(.semibold)
-                    .padding(.horizontal, 12).padding(.vertical, 3)
-            }.controlSize(.large).buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.02, green: 0.47, blue: 0.44))
-                .disabled(chosen.isEmpty).help("预览清单，确认后移至废纸篓")
-        }.disabled(running).padding(.horizontal, 20).frame(height: 62)
+            HStack(spacing: 7) {
+                Button { editing = true } label: { Image(systemName: "magnifyingglass") }
+                    .buttonStyle(.plain).keyboardShortcut(active ? KeyboardShortcut("f") : nil)
+                    .accessibilityLabel("搜索").foregroundStyle(LensTheme.muted)
+                TextField("搜索应用或分类", text: $query).textFieldStyle(.plain).focused($editing)
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(LensTheme.muted).accessibilityLabel("清除搜索")
+                }
+            }
+            .padding(.horizontal, 11).frame(minWidth: 154, maxWidth: 210, minHeight: 36)
+            .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 10))
+        }
     }
 
     private func filter(_ choice: Grade?) -> some View {
-        let sum = rows.filter { $0.grade == choice }.reduce(Int64(0)) { $0 + $1.bytes }
+        let matches = rows.filter { $0.grade == choice }
+        let sum = matches.reduce(Int64(0)) { $0 + $1.bytes }
+        let partial = matches.contains(where: \.partial)
+        let size = partial && sum == 0 ? "未统计" : (partial ? "≥ " : "") + capacity(sum)
+        let isActive = grade == choice
         return Button {
             grade = choice
             selected = nil
@@ -358,41 +285,179 @@ struct Dashboard: View {
                 if let choice {
                     Circle().fill(choice.tint).frame(width: 7, height: 7)
                     Text(choice.rawValue)
-                    Text(capacity(sum)).foregroundStyle(.secondary).font(.callout)
+                    Text(scanned == nil ? "—" : size)
+                        .font(.callout.monospacedDigit()).minimumScaleFactor(0.8).foregroundStyle(LensTheme.muted)
                 } else {
                     Text("全部")
                 }
-            }.fontWeight(grade == choice ? .semibold : .regular)
-                .padding(.horizontal, 10).frame(height: 34)
-                .background(grade == choice ? Color.teal.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+            }
+            .lineLimit(1).fontWeight(isActive ? .semibold : .regular)
+            .foregroundStyle(isActive ? LensTheme.accent : .primary)
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(isActive ? LensTheme.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .help(choice.map { $0.rawValue + "分类的目录总占用，包含不可勾选的文件" } ?? "显示全部项目")
+    }
+
+    @ViewBuilder private var content: some View {
+        if running && rows.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(message).lineLimit(1)
+                Text("仅在本机读取文件大小和目录信息").font(.callout).foregroundStyle(LensTheme.muted)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let item = current {
+            GeometryReader { proxy in
+                HStack(spacing: 16) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 10) {
+                            Text("勾选").frame(width: 26)
+                            Text("项目（\(visible.count)）")
+                            Spacer()
+                            Text("目录占用 ↓").frame(width: 96, alignment: .trailing)
+                            Text("清理建议").frame(width: 76)
+                        }
+                        .font(.callout).foregroundStyle(LensTheme.muted)
+                        .padding(.horizontal, 18).frame(height: 38)
+                        Divider()
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(visible) { row in
+                                    findingRow(row, inspected: row.id == item.id)
+                                }
+                            }.padding(8)
+                        }.id((grade?.rawValue ?? "") + query)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+                    Inspector(item: item, checked: selection.ids.contains(item.id)).id(item.id)
+                        .frame(width: min(405, max(300, proxy.size.width * 0.35)))
+                        .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        } else {
+            ContentUnavailableView("没有匹配的项目", systemImage: "magnifyingglass",
+                                   description: Text("试试其他分类或关键词，也可以重新扫描。"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func findingRow(_ row: Finding, inspected: Bool) -> some View {
+        HStack(spacing: 10) {
+            if row.canClean {
+                Toggle(row.name, isOn: Binding(
+                    get: { selection.ids.contains(row.id) },
+                    set: { checked in
+                        if selection.ids.contains(row.id) != checked {
+                            selected = row.id
+                            selection.toggle(row)
+                        }
+                    }
+                )).toggleStyle(.checkbox).labelsHidden()
+                    .frame(width: 26).disabled(running)
+                    .accessibilityLabel("勾选清理" + row.name)
+                    .help("可勾选 " + capacity(row.eligibleBytes))
+            } else {
+                Image(systemName: "lock.fill").font(.callout).foregroundStyle(LensTheme.muted)
+                    .frame(width: 26).help(row.lockReason).accessibilityLabel("不可勾选，" + row.lockReason)
+            }
+            Button { selected = row.id } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: row.icon).font(.system(size: 15))
+                        .foregroundStyle(inspected ? LensTheme.accent : LensTheme.muted)
+                        .frame(width: 30, height: 30)
+                        .background((inspected ? LensTheme.accent : LensTheme.muted).opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.name).lineLimit(1).fontWeight(.medium)
+                        Text(row.category).font(.callout).foregroundStyle(LensTheme.muted)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Text(row.displaySize).monospacedDigit().frame(width: 96, alignment: .trailing)
+                    Text(row.grade.rawValue).font(.callout.weight(.medium)).foregroundStyle(row.grade.tint)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(row.grade.tint.opacity(0.09), in: Capsule())
+                        .frame(width: 76)
+                }.frame(height: 54).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("查看详情 · " + row.name)
+            .accessibilityAddTraits(inspected ? .isSelected : [])
+        }
+        .padding(.horizontal, 10)
+        .background(inspected ? LensTheme.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var cleanupBar: some View {
+        let chosen = selection.items(in: rows)
+        let hidden = chosen.count - selection.items(in: visible).count
+        let bytes = chosen.reduce(Int64(0)) { $0 + $1.eligibleBytes }
+        return HStack(spacing: 12) {
+            Button("仅选建议项") { selection.recommended(rows) }
+            Button("取消全选") { selection.clear() }.disabled(chosen.isEmpty)
+            if hidden > 0 {
+                Label("含筛选外 \(hidden) 项", systemImage: "eye.slash")
+                    .font(.callout).foregroundStyle(LensTheme.amber)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("已勾选 \(chosen.count) 项")
+                    Text(capacity(bytes)).font(.system(size: 18, weight: .semibold, design: .rounded))
+                }
+                Text("确认后移到废纸篓，不会自动清空").font(.callout).foregroundStyle(LensTheme.muted)
+            }
+            Button(action: previewCleanup) {
+                Label("一键清理", systemImage: "trash").fontWeight(.semibold)
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+            }
+            .controlSize(.large).buttonStyle(.borderedProminent)
+            .disabled(chosen.isEmpty).help("预览清单，确认后移到废纸篓")
+        }
+        .disabled(running)
+        .padding(.horizontal, 24).frame(height: 74)
+        .background(LensTheme.panel)
     }
 }
 
 struct Inspector: View {
     let item: Finding
+    let checked: Bool
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
-                Label(item.grade.rawValue, systemImage: item.grade.icon)
-                    .foregroundStyle(item.grade.tint).fontWeight(.semibold)
-                Text(item.name).font(.title3.bold()).textSelection(.enabled)
-                Text(item.displaySize).font(.system(size: 30, weight: .medium, design: .rounded))
-                if item.partial {
-                    Label("未完整统计", systemImage: "info.circle").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label(item.grade.rawValue, systemImage: item.grade.icon)
+                            .foregroundStyle(item.grade.tint).fontWeight(.semibold)
+                        Spacer()
+                        Text(item.canClean ? (checked ? "已勾选" : "未勾选") : "仅供查看")
+                            .font(.callout).foregroundStyle(LensTheme.muted)
+                    }
+                    Text(item.name).font(.system(size: 17, weight: .semibold)).textSelection(.enabled)
                 }
-                Divider()
+                HStack(spacing: 12) {
+                    metric(item.partial ? "目录占用（不完整）" : "目录占用", item.displaySize, .primary)
+                    Divider()
+                    metric("可勾选容量", item.canClean ? capacity(item.eligibleBytes) : "不可勾选",
+                           item.canClean ? LensTheme.accent : LensTheme.muted)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(12).background(LensTheme.canvas, in: RoundedRectangle(cornerRadius: 9))
                 if item.canClean {
-                    section("能否删除", item.grade.permission)
-                    section("可勾选范围", "\(item.files.count) 个候选文件，约 \(capacity(item.eligibleBytes))。核对时排除占用项。")
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.grade.permission).fontWeight(.medium)
+                        Text("\(item.files.count) 个候选文件，核对时排除正在使用的文件。")
+                            .font(.callout).foregroundStyle(LensTheme.muted)
+                    }
                 } else {
-                    section("为何未开放勾选", item.lockReason)
+                    section("锁定原因", item.lockReason)
                 }
                 section("清理影响", item.reason)
                 section("建议操作", item.action)
                 Divider()
-                Text("在访达中显示  ·  \(item.paths.count) 个位置").font(.callout).foregroundStyle(.secondary)
+                Text("在访达中显示  ·  \(item.paths.count) 个位置").font(.callout).foregroundStyle(LensTheme.muted)
                 ForEach(item.paths, id: \.self) { url in
                     Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: {
                         HStack(alignment: .top, spacing: 8) {
@@ -400,19 +465,27 @@ struct Inspector: View {
                             Text((url.path as NSString).abbreviatingWithTildeInPath)
                                 .font(.system(size: 12, design: .monospaced))
                                 .multilineTextAlignment(.leading).lineLimit(4)
-                            Spacer()
+                            Spacer(minLength: 0)
                             Image(systemName: "arrow.up.right")
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle()).foregroundStyle(Color.accentColor)
+                            .contentShape(Rectangle()).foregroundStyle(LensTheme.accent)
                     }.buttonStyle(.plain).help("在访达中显示  " + url.path)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(23)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
         }
+    }
+
+    private func metric(_ title: String, _ value: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.callout).foregroundStyle(LensTheme.muted)
+            Text(value).font(.system(size: 18, weight: .semibold, design: .rounded))
+                .foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.72)
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func section(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.callout).foregroundStyle(.secondary)
+            Text(title).font(.callout).foregroundStyle(LensTheme.muted)
             Text(text).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
     }
