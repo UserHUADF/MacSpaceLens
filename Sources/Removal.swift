@@ -12,6 +12,7 @@ struct RemovalPolicy {
         let components = directory.split(separator: "/")
         guard path.hasPrefix("/"), !path.utf8.contains(0),
               !path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) else { return "路径无效。" }
+        if ScanPrivacy.excludes(path) { return "照片和 iCloud 不在扫描或清理范围内。" }
         if entry.partial { return "没有完整读取这个项目，请检查权限后重新扫描。" }
         if entry.stamp.restricted { return "受保护、仅在云端或存在多个硬链接，无法安全移走。" }
         if entry.identifier?.lowercased() == "io.github.userhuadf.macspacelens" ||
@@ -83,10 +84,13 @@ struct RemovalItem: Identifiable {
     let modified: Int64
     // Bundles move as units. Never follow a symlink inside a bundle.
     private let contents: Set<DiskStamp>?
+    private let strict: Bool
     var isDirectory: Bool { contents != nil }
     var id: String { path }
 
-    fileprivate init(path: String, role: RemovalRole, expected: DiskStamp?, opened: Set<FileID>, staged: Bool = false) throws {
+    init(path: String, role: RemovalRole, expected: DiskStamp?, opened: Set<FileID>,
+         staged: Bool = false, strict: Bool = false) throws {
+        self.strict = strict
         let info = try Self.inspect(path, role: role, staged: staged)
         let stamp = DiskStamp(info)
         if let expected, stamp != expected { throw Verification.changed }
@@ -99,7 +103,7 @@ struct RemovalItem: Identifiable {
             var records = Set<DiskStamp>()
             var total: Int64?
             var failure: Verification?
-            DiskWalker.walk(roots: [path], cancelled: { failure != nil }, visit: { current, size, data, partial in
+            DiskWalker.walk(roots: [path], strict: strict, cancelled: { failure != nil || Task.isCancelled }, visit: { current, size, data, partial in
                 let key = DiskStamp(data)
                 if partial || data.st_flags & UInt32(SF_DATALESS) != 0 ||
                     (role != .program && data.st_uid != getuid()) { failure = .access }
@@ -122,6 +126,7 @@ struct RemovalItem: Identifiable {
     }
 
     private static func inspect(_ path: String, role: RemovalRole, staged: Bool) throws -> stat {
+        guard !ScanPrivacy.excludes(path) else { throw Verification.access }
         var info = stat()
         guard fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else { throw Verification.changed }
         let directory = info.st_mode & S_IFMT == S_IFDIR
@@ -132,7 +137,8 @@ struct RemovalItem: Identifiable {
     }
 
     fileprivate func verify(at location: String, opened: Set<FileID>, staged: Bool) throws {
-        let now = try RemovalItem(path: location, role: role, expected: staged ? nil : stamp, opened: opened, staged: staged)
+        let now = try RemovalItem(path: location, role: role, expected: staged ? nil : stamp, opened: opened,
+                                  staged: staged, strict: strict)
         // Renaming changes the root ctime. Its identity, mtime and children must still match.
         guard now.stamp.id == stamp.id, now.modified == modified, now.contents == contents,
               now.bytes == bytes else { throw Verification.changed }
@@ -146,6 +152,9 @@ struct RemovalPlan: Identifiable {
     private(set) var items = [RemovalItem]()
     private(set) var issues = [RemovalIssue]()
     private(set) var note: String?
+    private var residueScanner: ResidueScanner?
+    private var residueIDs = [String: String]()
+    var isResidue: Bool { residueScanner != nil }
 
     private init(app: CatalogEntry?, policy: RemovalPolicy) {
         self.app = app
@@ -175,6 +184,28 @@ struct RemovalPlan: Identifiable {
             } else {
                 plan.add(entry.path, role: entry.kind == .installer ? .installer : .file,
                          expected: entry.stamp, opened: opened)
+            }
+        }
+        return plan
+    }
+
+    static func residues(_ selected: [Residue], scanner: ResidueScanner = .local, opened: Set<FileID>) throws -> Self {
+        var plan = Self(app: nil, policy: scanner.policy)
+        plan.residueScanner = scanner
+        let protected = try scanner.protectedIDs(Set(selected.map(\.identifier)))
+        var seen = Set<String>()
+        for entry in selected where seen.insert(entry.id).inserted {
+            let item = entry.item
+            guard !protected.contains(entry.identifier), item.path.hasPrefix(scanner.policy.home + "/Library/") else {
+                plan.reject(item.path, "检测到关联应用，已保留。")
+                continue
+            }
+            do {
+                try item.verify(at: item.path, opened: opened, staged: false)
+                plan.items.append(item)
+                plan.residueIDs[item.path] = entry.identifier
+            } catch {
+                plan.reject(item.path, (error as? Verification ?? .access).rawValue)
             }
         }
         return plan
@@ -219,6 +250,7 @@ struct RemovalPlan: Identifiable {
         ]
         for (relative, role) in paths {
             let path = policy.home + "/Library/" + relative
+            if ScanPrivacy.excludes(path) { continue }
             var info = stat()
             if fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) != 0 {
                 if errno != ENOENT { plan.reject(path, Verification.access.rawValue) }
@@ -239,8 +271,19 @@ extension RemovalPlan {
     func execute(included: Set<String>, opened: Set<FileID>, running: Bool,
                  trash: (URL) throws -> Void) -> RemovalReport {
         var report = RemovalReport(issues: issues)
-        let request = items.filter { included.contains($0.path) }
+        var request = items.filter { included.contains($0.path) }
         guard !request.isEmpty else { return report }
+        if let scanner = residueScanner {
+            let identifiers = Set(request.compactMap { residueIDs[$0.path] })
+            let protected = try? scanner.protectedIDs(identifiers)
+            request.removeAll { item in
+                if let id = residueIDs[item.path], let protected, !protected.contains(id) { return false }
+                let reason = protected == nil ? "无法复核应用安装状态，已保留。" : "检测到关联应用，已保留。"
+                report.issues.append(RemovalIssue(path: item.path, reason: reason))
+                return true
+            }
+            guard !request.isEmpty else { return report }
+        }
         if let app {
             guard request.first?.path == app.path, !running else {
                 report.issues.append(RemovalIssue(path: app.path, reason: running ? Verification.busy.rawValue : "未确认卸载应用。"))

@@ -57,6 +57,8 @@ import Foundation
         try testUninstall(in: fixture.appending(path: "uninstall"))
         try testDiskWalker()
         try testFileKind()
+        try testScanPrivacy(in: fixture.appending(path: "privacy"))
+        try testOrphanedResidues(in: fixture.appending(path: "orphans"))
         try await testCatalog(in: fixture.appending(path: "catalog"))
         print("Passed: allocated blocks, hard links, symlinks, protected data, temp markers, repeat scans")
     }

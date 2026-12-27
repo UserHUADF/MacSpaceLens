@@ -13,6 +13,11 @@ final class CatalogModel: ObservableObject {
     @Published private(set) var marked = [String: CatalogEntry]()
     @Published var report: RemovalReport?
     var completedIndex: CatalogIndex? { phase == .finished ? index : nil }
+    var residueScanner: ResidueScanner {
+        var scanner = ResidueScanner.local
+        scanner.catalog = index
+        return scanner
+    }
 
     func mark(_ entry: CatalogEntry, checked: Bool, policy: RemovalPolicy = .current) {
         if checked {
@@ -28,11 +33,18 @@ final class CatalogModel: ObservableObject {
     func refreshAfterRemoval(_ result: RemovalReport, uninstall: Bool) async {
         report = result
         if !uninstall { clearMarks() }
+        await updateIndex(after: result)
+    }
+
+    func updateIndex(after result: RemovalReport, external: Bool = false) async {
         guard !result.moved.isEmpty || result.recovery != nil else { return }
-        if uninstall {
-            marked = marked.filter { path, _ in
-                !result.moved.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
-            }
+        marked = marked.filter { path, _ in
+            !result.moved.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
+        }
+        // A residue cleanup must never start a full-disk search.
+        if external && (phase != .finished || result.recovery != nil) {
+            if phase != .idle { outdated = true }
+            return
         }
         queryTask?.cancel()
         current.page = 0
@@ -48,6 +60,7 @@ final class CatalogModel: ObservableObject {
             fetch()
             return
         }
+        if external { outdated = true; fetch(); return }
         scanTask?.cancel()
         phase = .idle
         start(roots: scanRoots)

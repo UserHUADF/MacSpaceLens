@@ -234,6 +234,22 @@ final class CatalogIndex: @unchecked Sendable {
         }
     }
 
+    func knownApplicationIDs() throws -> Set<String> {
+        try lock.withLock {
+            var statement: OpaquePointer?
+            let sql = "SELECT identifier FROM files WHERE kind > 0 AND kind = 1 AND identifier IS NOT NULL"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw Failure.storage }
+            defer { sqlite3_finalize(statement) }
+            var ids = Set<String>()
+            while true {
+                let step = sqlite3_step(statement)
+                if step == SQLITE_DONE { return ids }
+                guard step == SQLITE_ROW, let value = sqlite3_column_text(statement, 0) else { throw Failure.storage }
+                ids.insert(String(cString: value).lowercased())
+            }
+        }
+    }
+
     func uniqueApplication(_ identifier: String) -> Bool {
         lock.withLock {
             var statement: OpaquePointer?

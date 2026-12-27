@@ -241,7 +241,7 @@ struct Dashboard: View {
                         Button("统计说明") { showInfo.toggle() }
                             .buttonStyle(.link).foregroundStyle(LensTheme.accent)
                             .popover(isPresented: $showInfo) {
-                                Text("仅检查常见目录，范围与系统设置的“系统数据”不完全相同。扫描只读取文件元数据。未授权目录、聊天容器和未命中规则的位置可能没有统计。\n\n分类容量和目录占用按已分配的磁盘块计算，跳过符号链接并对硬链接去重。≥ 表示部分位置未统计。底部仅汇总勾选项中符合规则的文件，核对时会排除占用项。\n\n侧栏的可用空间取自系统数据卷。APFS 克隆可共享数据，实际释放量可能更少。")
+                                Text("仅检查常见目录，范围与系统设置的“系统数据”不完全相同。跳过照片图库、图片目录、常见图片格式和 iCloud。未授权目录、聊天容器和未命中规则的位置可能没有统计。\n\n分类容量和目录占用按已分配的磁盘块计算，跳过符号链接并对硬链接去重。≥ 表示部分位置未统计。底部仅汇总勾选项中符合规则的文件，核对时会排除占用项。\n\n侧栏的可用空间取自系统数据卷。APFS 克隆可共享数据，实际释放量可能更少。")
                                     .frame(width: 320).fixedSize(horizontal: false, vertical: true).padding()
                             }
                     }

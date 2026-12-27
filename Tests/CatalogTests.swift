@@ -59,6 +59,8 @@ func testCatalog(in folder: URL) async throws {
     precondition(relocated.count == 7 && relocated.allSatisfy { $0.path.hasPrefix(docs.path + "/") })
 
     let model = CatalogModel()
+    await model.updateIndex(after: RemovalReport(moved: ["/mock/residue"]), external: true)
+    precondition(model.phase == .idle && !model.running && !model.outdated && model.report == nil)
     func until(_ ready: () -> Bool) async throws {
         let limit = ContinuousClock.now + .seconds(10)
         while !ready() {
@@ -113,10 +115,14 @@ func testCatalog(in folder: URL) async throws {
     model.show(CatalogQuery(kind: .app, hideEmbedded: true))
     try await until { !model.searching }
     precondition(model.entries.count == 1 && model.entries.first?.identifier == "test.local.editor")
+    model.mark(matches[0], checked: true, policy: policy)
+    await model.updateIndex(after: RemovalReport(moved: [matches[0].path]), external: true)
+    try await until { !model.searching }
+    precondition(model.marked.isEmpty && model.progress.total == 211 && model.entries.count == 1)
     let path = apps[0].path
     await model.refreshAfterRemoval(RemovalReport(moved: [path], directories: [path]), uninstall: true)
     try await until { !model.running && !model.searching }
-    precondition(model.entries.isEmpty && model.progress.applications == 0 && model.progress.total == 209)
+    precondition(model.entries.isEmpty && model.progress.applications == 0 && model.progress.total == 208)
     precondition(fm.fileExists(atPath: path))
     let old = try store.discard([docs.path], directories: [docs.path])
     precondition(old.total == 4 && old.installers == 2 && old.applications == 1)

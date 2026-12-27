@@ -5,12 +5,16 @@ enum Scanner {
     // Open only directories. O_NOFOLLOW_ANY rejects symlinks in every path component.
     private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
-    private final class Meter {
+    final class Meter {
         var links = Set<FileID>()
         var partial = false
         var skipped = [URL]()
 
         func openDirectory(_ url: URL) -> Int32 {
+            guard !ScanPrivacy.excludes(url.path) else { return -1 }
+            var info = stat()
+            if fstatat(AT_FDCWD, url.path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+               info.st_flags & UInt32(SF_DATALESS) != 0 { return -1 }
             let fd = open(url.path, flags)
             if fd < 0 && errno != ENOENT && errno != ENOTDIR && errno != ELOOP {
                 partial = true
@@ -35,6 +39,7 @@ enum Scanner {
                 withUnsafePointer(to: &entry.pointee.d_name) {
                     $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { name in
                         if name[0] == 46 && (name[1] == 0 || (name[1] == 46 && name[2] == 0)) { return }
+                        guard let entry = String(validatingUTF8: name), ScanPrivacy.kind(entry) == .visible else { return }
                         visit(name)
                     }
                 }
@@ -69,7 +74,7 @@ enum Scanner {
                     if errno != ENOENT { self.partial = true }
                     return
                 }
-                guard info.st_dev == device else { return }
+                guard info.st_dev == device, info.st_flags & UInt32(SF_DATALESS) == 0 else { return }
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR:
                     let child = openat(fd, name, flags)

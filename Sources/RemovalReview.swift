@@ -7,7 +7,7 @@ struct RemovalReview: View {
     @State private var changed = Set<String>()
 
     private func included(_ item: RemovalItem) -> Bool {
-        if item.role.optionalData { return changed.contains(item.path) }
+        if item.role.optionalData && !plan.isResidue { return changed.contains(item.path) }
         return !changed.contains(item.path)
     }
 
@@ -17,18 +17,26 @@ struct RemovalReview: View {
 
     private var height: CGFloat {
         if plan.items.isEmpty && plan.issues.count == 1 { return 260 }
-        if plan.items.count == 1 && plan.issues.isEmpty { return 350 }
+        if plan.items.count == 1 && plan.issues.isEmpty { return plan.isResidue ? 414 : 350 }
         return 526
     }
 
     private var title: String {
         if plan.items.isEmpty { return plan.app == nil ? "没有可移动的项目" : "暂时无法卸载" }
+        if plan.isResidue { return "确认清理卸载残留？" }
         return plan.app == nil ? "确认批量删除？" : "确认卸载应用？"
+    }
+
+    private var explanation: String {
+        if plan.isResidue { return "未找到对应应用，仍可能有其他软件在使用这些数据。请核对所选路径，取消不确定的项目。" }
+        if plan.app != nil { return "按应用标识精确匹配。缓存和日志可随应用清理，包含个人数据的项目需另行勾选。" }
+        return "请核对全部路径，包括其他页和筛选外的勾选。可在此取消不想删除的项目。"
     }
 
     var body: some View {
         let chosen = plan.items.filter(included)
         let bytes = chosen.reduce(Int64(0)) { $0 + $1.bytes }
+        let personal = chosen.filter(\.role.optionalData).count
         let combined = plan.app != nil && chosen.count > 1
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -39,8 +47,7 @@ struct RemovalReview: View {
                 }
             }
             if !plan.items.isEmpty {
-                Text(plan.app == nil ? "请核对全部路径，包括其他页和筛选外的勾选。可在此取消不想删除的项目。" :
-                        "按应用标识精确匹配。缓存和日志可随应用清理，包含个人数据的项目需另行勾选。")
+                Text(explanation)
                     .foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
             }
             if let note = plan.note {
@@ -52,7 +59,7 @@ struct RemovalReview: View {
                     ForEach(plan.items.filter { !$0.role.optionalData }) { item in itemRow(item) }
                     if plan.items.contains(where: { $0.role.optionalData }) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label("个人数据 · 默认保留", systemImage: "exclamationmark.triangle")
+                            Label(plan.isResidue ? "手动选择的个人数据" : "个人数据 · 默认保留", systemImage: "exclamationmark.triangle")
                                 .fontWeight(.semibold)
                             Text("可能含设置、会话、登录状态或本地文档。请先备份需要的内容。")
                                 .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -64,12 +71,17 @@ struct RemovalReview: View {
             }
             .background(LensTheme.canvas, in: RoundedRectangle(cornerRadius: 10))
             if !plan.items.isEmpty {
-                Text("确认后移入废纸篓，不会自动清空。同步目录的删除可能影响其他设备。清空前可按原路径恢复。")
+                Text(plan.isResidue ? "确认后移入废纸篓，清空前可按原路径恢复。不会卸载应用。" :
+                     "确认后移入废纸篓，不会自动清空。同步目录的删除可能影响其他设备。清空前可按原路径恢复。")
                     .font(.callout).foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 12) {
                 Button(plan.items.isEmpty ? "知道了" : "取消", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
+                if plan.isResidue && personal > 0 {
+                    Label("含 \(personal) 项可能的个人数据", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.medium)).foregroundStyle(LensTheme.amber)
+                }
                 if combined, let app = plan.app {
                     Button("仅卸载应用", role: .destructive) { confirm([app.path]) }
                         .help("只移动应用包，保留全部残留和个人数据")
@@ -100,9 +112,10 @@ struct RemovalReview: View {
                 }
                 let name = plan.app == nil ? (item.path as NSString).lastPathComponent :
                     (item.role == .program ? plan.app?.name ?? item.role.rawValue : item.role.rawValue)
-                Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                Text(plan.isResidue ? item.role.rawValue + " · " + name : name)
+                    .fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                if item.role == .cache || item.role == .logs {
+                if plan.app != nil && (item.role == .cache || item.role == .logs) {
                     Button(active ? "保留此项" : "加入清理") { toggle(item.path) }.buttonStyle(.link).foregroundStyle(LensTheme.accent)
                 }
                 Text(active ? capacity(item.bytes) : "保留  ·  " + capacity(item.bytes))

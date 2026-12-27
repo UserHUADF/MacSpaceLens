@@ -26,7 +26,7 @@ enum DiskWalker {
         var partial = false
     }
 
-    static func walk(roots: [String], cancelled: () -> Bool,
+    static func walk(roots: [String], strict: Bool = false, cancelled: () -> Bool,
                      visit: (_ path: String, _ allocated: Int64, _ info: stat, _ partial: Bool) -> Void,
                      issue: (_ path: String) -> Void) {
         // A dispatch worker may be reused by another task. Restore its original policy.
@@ -108,6 +108,15 @@ enum DiskWalker {
                 if childName == "." || childName == ".." { continue }
                 let childPath = folder.prefix + childName
                 if (folder.path == "/" || folder.path == "/System") && excluded.contains(childPath) { continue }
+                let privacy = ScanPrivacy.kind(childName)
+                if privacy != .visible || ScanPrivacy.syncedHomeFolder(childPath) {
+                    // Artwork inside an app is omitted from the index. The user can still
+                    // uninstall the application as a unit, never an enclosing residue folder.
+                    if strict || privacy != .image || !folder.prefix.lowercased().contains(".app/contents/") {
+                        stack[index].partial = true
+                    }
+                    continue
+                }
                 let fd = dirfd(folder.stream)
                 var child = stat()
                 guard fstatat(fd, childName, &child, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -115,7 +124,17 @@ enum DiskWalker {
                     stack[index].partial = true
                     continue
                 }
-                guard child.st_dev == device || child.st_dev == dataDevice else { continue }
+                guard child.st_dev == device || child.st_dev == dataDevice else {
+                    if strict { stack[index].partial = true }
+                    continue
+                }
+                let type = child.st_mode & S_IFMT
+                if child.st_flags & UInt32(SF_DATALESS) != 0 ||
+                    (strict && (DiskStamp(child).restricted || (type != S_IFREG && type != S_IFDIR) ||
+                                childName.lowercased().hasSuffix(".app"))) {
+                    stack[index].partial = true
+                    continue
+                }
                 if let result = enter(fd, childName, childPath, child) {
                     stack[index].bytes += result.bytes
                     if result.partial { stack[index].partial = true }
@@ -126,11 +145,13 @@ enum DiskWalker {
 
         for root in roots {
             if cancelled() { return }
+            if ScanPrivacy.excludes(root) { continue }
             var info = stat()
             guard fstatat(AT_FDCWD, root, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else {
                 issue(root)
                 continue
             }
+            if info.st_flags & UInt32(SF_DATALESS) != 0 { continue }
             if root == "/" {
                 // Enter Data through the unified startup namespace, never via its duplicate mount.
                 var data = stat()
@@ -145,6 +166,7 @@ enum DiskWalker {
                 }
                 for path in first {
                     if cancelled() { return }
+                    if ScanPrivacy.excludes(path) { continue }
                     var folder = stat()
                     guard fstatat(AT_FDCWD, path, &folder, AT_SYMLINK_NOFOLLOW_ANY) == 0,
                           folder.st_mode & S_IFMT == S_IFDIR,

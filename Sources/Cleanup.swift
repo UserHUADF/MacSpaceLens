@@ -82,11 +82,11 @@ struct CacheFile {
 
     var isCurrent: Bool {
         var info = stat()
-        return lstat(url.path, &info) == 0 && unchanged(info)
+        return !ScanPrivacy.excludes(url.path) && fstatat(AT_FDCWD, url.path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 && unchanged(info)
     }
 
     func unchanged(_ s: stat, afterMove: Bool = false) -> Bool {
-        s.st_mode & S_IFMT == S_IFREG && s.st_uid == getuid() && s.st_nlink == 1 &&
+        s.st_mode & S_IFMT == S_IFREG && s.st_uid == getuid() && s.st_nlink == 1 && s.st_flags & UInt32(SF_DATALESS) == 0 &&
         id.device == s.st_dev && id.inode == s.st_ino && length == s.st_size &&
         (afterMove || (change.tv_sec == s.st_ctimespec.tv_sec && change.tv_nsec == s.st_ctimespec.tv_nsec)) &&
         modified.tv_sec == s.st_mtimespec.tv_sec && modified.tv_nsec == s.st_mtimespec.tv_nsec

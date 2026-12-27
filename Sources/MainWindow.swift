@@ -22,7 +22,8 @@ enum LensTheme {
 }
 
 enum SectionID: String, CaseIterable {
-    case cleanup = "空间清理", files = "全部文件", apps = "应用程序", installers = "安装包"
+    case cleanup = "空间清理", residues = "卸载残留", files = "全部文件", apps = "应用程序", installers = "安装包"
+    var isCatalog: Bool { self != .cleanup && self != .residues }
     var kind: FileKind? {
         switch self {
         case .apps: return .app
@@ -33,6 +34,7 @@ enum SectionID: String, CaseIterable {
     var symbol: String {
         switch self {
         case .cleanup: return "sparkles"
+        case .residues: return "square.stack.3d.up.slash"
         case .files: return "doc.on.doc"
         case .apps: return "square.grid.2x2"
         case .installers: return "shippingbox"
@@ -45,6 +47,7 @@ struct MainWindow: View {
     @State private var section = SectionID.cleanup
     @State private var disk = Disk()
     @StateObject private var catalog = CatalogModel()
+    @State private var residues = ResidueSession()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -57,7 +60,9 @@ struct MainWindow: View {
                     .allowsHitTesting(section == .cleanup)
                     .accessibilityHidden(section != .cleanup)
                     .opacity(section == .cleanup ? 1 : 0)
-                if section != .cleanup {
+                if section == .residues {
+                    ResidueBrowser(session: $residues, lifetime: lifetime, catalog: catalog)
+                } else if section.isCatalog {
                     CatalogBrowser(section: section, model: catalog, lifetime: lifetime).id(section)
                 }
             }
@@ -72,6 +77,10 @@ struct MainWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SpaceLensFilesMoved"))) { _ in
             catalog.outdated = true
+            residues = ResidueSession()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SpaceLensCatalogChanged"))) { _ in
+            if section != .residues { residues = ResidueSession() }
         }
     }
 
@@ -82,15 +91,16 @@ struct MainWindow: View {
                     .resizable().frame(width: 44, height: 44)
                 Text("空间透镜").font(.system(size: 18, weight: .semibold))
             }.padding(.leading, 4).padding(.top, 21).padding(.bottom, 32)
-            navigation(.cleanup)
+            navigation(.cleanup).padding(.bottom, 4)
+            navigation(.residues)
             Divider().overlay(.white.opacity(0.16)).padding(.vertical, 20).padding(.horizontal, 10)
             Text("本机查找").font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.69))
                 .padding(.leading, 12).padding(.bottom, 9)
-            ForEach(SectionID.allCases.dropFirst(), id: \.self) { item in
+            ForEach(SectionID.allCases.filter(\.isCatalog), id: \.self) { item in
                 navigation(item).padding(.bottom, 4)
             }
             Spacer()
-            if catalog.running && section == .cleanup {
+            if catalog.running && !section.isCatalog {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.small)
                     Text("正在查找文件").font(.callout)
@@ -117,7 +127,7 @@ struct MainWindow: View {
                 Image(systemName: item.symbol).font(.system(size: 16, weight: .medium)).frame(width: 19).padding(.trailing, 9)
                 Text(item.rawValue).font(.system(size: 14, weight: active ? .semibold : .regular)).fixedSize()
                 Spacer(minLength: 4)
-                if item != .cleanup, catalog.progress.total > 0 {
+                if item.isCatalog, catalog.progress.total > 0 {
                     let count = catalog.progress.count(item.kind)
                     Text(count >= 10_000 ? String(format: "%.1f万", Double(count) / 10_000) : count.formatted())
                         .font(.caption.monospacedDigit()).minimumScaleFactor(0.78)

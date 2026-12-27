@@ -68,7 +68,7 @@ struct AppMetadata {
     init(path: String) {
         let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
         let previous = getiopolicy_np(policy, IOPOL_SCOPE_THREAD)
-        guard FileKind.classify(path: path, isDirectory: true) == .app, !path.utf8.contains(0),
+        guard FileKind.classify(path: path, isDirectory: true) == .app, !path.utf8.contains(0), !ScanPrivacy.excludes(path),
               previous >= 0, setiopolicy_np(policy, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else {
             name = nil
             version = nil

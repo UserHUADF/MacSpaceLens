@@ -107,7 +107,7 @@ struct CatalogBrowser: View {
     private func anotherCopy(_ app: CatalogEntry) -> Bool {
         guard let id = app.identifier, id.utf8.count <= 180 else { return true }
         return NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).contains {
-            $0.path != app.path && FileManager.default.fileExists(atPath: $0.path)
+            $0.path != app.path && (ScanPrivacy.excludes($0.path) || FileManager.default.fileExists(atPath: $0.path))
         }
     }
 
@@ -500,7 +500,7 @@ private struct CoverageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("扫描范围与访问权限").font(.title2.bold())
-            Text("按启动盘可访问的路径查找普通文件、隐藏文件、应用包及包内文件。跳过符号链接、其他挂载卷、重复系统视图和虚拟目录，不主动下载云端内容。")
+            Text("查找启动盘内可访问的文件和应用。跳过图片目录、照片图库、常见图片格式、iCloud 与云盘目录，也跳过符号链接、其他挂载卷及重复系统视图。")
                 .fixedSize(horizontal: false, vertical: true)
             Text("应用与安装包按扩展名识别。容量按分配的磁盘块统计。包和内部文件会分别显示，大小不能直接相加。临时索引只用于本次查找，不上传。")
                 .fixedSize(horizontal: false, vertical: true)
