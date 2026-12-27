@@ -45,7 +45,7 @@ struct RemovalPolicy {
 enum RemovalRole: String {
     case file = "文件", installer = "安装包或映像", program = "应用程序"
     case cache = "缓存", logs = "日志", preferences = "偏好设置", state = "窗口与会话状态"
-    case support = "应用支持数据", website = "网页与登录数据"
+    case support = "应用支持数据", website = "网页与登录数据", archive = "发布归档"
 
     var optionalData: Bool {
         switch self {
@@ -71,7 +71,7 @@ struct RemovalReport {
 
 private enum Verification: String, Error {
     case changed = "路径、文件身份或内容已变化，请重新扫描。"
-    case access = "无权限、云端项目、链接或受保护文件，已跳过。"
+    case access = "权限不足，或包含照片、云端内容、链接等受保护项目，已跳过。"
     case busy = "正在使用，请退出相关应用后重试。"
     case failed = "无法移动，请检查访问权限和磁盘空间。"
 }
@@ -103,7 +103,8 @@ struct RemovalItem: Identifiable {
             var records = Set<DiskStamp>()
             var total: Int64?
             var failure: Verification?
-            DiskWalker.walk(roots: [path], strict: strict, cancelled: { failure != nil || Task.isCancelled }, visit: { current, size, data, partial in
+            DiskWalker.walk(roots: [path], strict: strict, archive: role == .archive,
+                            cancelled: { failure != nil || Task.isCancelled }, visit: { current, size, data, partial in
                 let key = DiskStamp(data)
                 if partial || data.st_flags & UInt32(SF_DATALESS) != 0 ||
                     (role != .program && data.st_uid != getuid()) { failure = .access }
@@ -171,6 +172,20 @@ struct RemovalPlan: Identifiable {
         } catch {
             reject(path, (error as? Verification ?? .access).rawValue)
         }
+    }
+
+    static func individual(_ target: SingleTarget, policy: RemovalPolicy, opened: Set<FileID>) -> Self {
+        var plan = Self(app: nil, policy: policy)
+        guard target.home == policy.home else { plan.reject(target.path, Verification.access.rawValue); return plan }
+        do {
+            let role: RemovalRole = target.kind == .archive ? .archive : .support
+            let item = try RemovalItem(path: target.path, role: role, expected: target.stamp, opened: opened, strict: true)
+            guard item.isDirectory == (target.kind != .session) else { throw Verification.changed }
+            plan.items = [item]
+        } catch {
+            plan.reject(target.path, (error as? Verification ?? .access).rawValue)
+        }
+        return plan
     }
 
     static func files(_ entries: [CatalogEntry], policy: RemovalPolicy = .current, opened: Set<FileID>) -> Self {
@@ -268,11 +283,15 @@ struct RemovalPlan: Identifiable {
 extension RemovalPlan {
     // Only paths frozen in this preview can enter the batch. The UI calls this
     // after an explicit confirmation and a second check of running/open files.
-    func execute(included: Set<String>, opened: Set<FileID>, running: Bool,
+    func execute(included: Set<String>, opened: Set<FileID>, running: Bool, riskAccepted: Bool = false,
                  trash: (URL) throws -> Void) -> RemovalReport {
         var report = RemovalReport(issues: issues)
         var request = items.filter { included.contains($0.path) }
         guard !request.isEmpty else { return report }
+        if !riskAccepted && (isResidue || request.contains(where: { $0.role.optionalData || $0.role == .archive })) {
+            report.issues += request.map { RemovalIssue(path: $0.path, reason: "未确认清理风险，已保留。") }
+            return report
+        }
         if let scanner = residueScanner {
             let identifiers = Set(request.compactMap { residueIDs[$0.path] })
             let protected = try? scanner.protectedIDs(identifiers)

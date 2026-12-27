@@ -56,6 +56,9 @@ func checkCleanup(in root: URL) throws {
     let opened = Set(chrome.files.filter { $0.url == busy }.map(\.id))
     let plan = CleanupPlan(rows: selection.items(in: rows), opened: opened)
     precondition(plan.count == 5 && plan.skipped == 1)
+    precondition(plan.requiresAcknowledgement && plan.warnings.map(\.id) == [logs.id])
+    let rejected = plan.execute(stagingParent: support, opened: []) { _ in preconditionFailure() }
+    precondition(rejected.moved == 0 && present(cache) && present(log))
     precondition(!present(trash) && present(cache) && present(log)) // Preview, then cancel.
     let new = try seed(base + "3333333333333333_0")
     try Data([1, 2, 3]).write(to: changed)
@@ -64,7 +67,7 @@ func checkCleanup(in root: URL) throws {
     let updated = CleanupPlan(rows: selection.items(in: rows), opened: opened)
     precondition(updated.count == 3 && updated.skipped == 3)
     let nowOpen = Set(chrome.files.filter { $0.url == becomesBusy }.map(\.id))
-    let result = plan.execute(stagingParent: support, opened: nowOpen) { batch in
+    let result = plan.execute(stagingParent: support, opened: nowOpen, riskAccepted: true) { batch in
         try fm.moveItem(at: batch, to: trash)
     }
     precondition(result.moved == 2 && result.skipped == 4 && result.failed == 0)
@@ -97,7 +100,7 @@ func checkCleanup(in root: URL) throws {
     precondition(onlyOne.count == 0)
     let newLog = try seed("Library/Logs/example/log2.log")
     let retry = CleanupPlan(rows: scan().filter { $0.id == logs.id }, opened: [])
-    let conflict = retry.execute(stagingParent: support, opened: []) { _ in
+    let conflict = retry.execute(stagingParent: support, opened: [], riskAccepted: true) { _ in
         try Data([1]).write(to: newLog)
         throw CocoaError(.fileWriteNoPermission)
     }

@@ -69,6 +69,8 @@ func testOrphanedResidues(in home: URL) throws {
     precondition(rechecked.items.map(\.path) == [second])
     let cancelled = plan.execute(included: [], opened: [], running: false) { _ in preconditionFailure() }
     precondition(cancelled.moved.isEmpty && paths.allSatisfy(exists))
+    let noConsent = plan.execute(included: [cache, prefs], opened: [], running: false) { _ in preconditionFailure() }
+    precondition(noConsent.moved.isEmpty && noConsent.issues.count == 2 && paths.allSatisfy(exists))
     let oldStamp = result.entries.first { $0.id == prefs }!.item.stamp
     let busy = try RemovalPlan.residues(selected, scanner: scanner, opened: [oldStamp.id])
     precondition(busy.items.count == 3 && busy.issues.map(\.path) == [prefs])
@@ -79,7 +81,7 @@ func testOrphanedResidues(in home: URL) throws {
     try install(other.uppercased())
     try seed("Caches/\(old)/nested/added-after-preview")
     let trash = home.appending(path: "Mock Trash")
-    let report = plan.execute(included: [cache, logs, second, support], opened: [], running: false) {
+    let report = plan.execute(included: [cache, logs, second, support], opened: [], running: false, riskAccepted: true) {
         try fm.moveItem(at: $0, to: trash)
     }
     precondition(report.moved == [logs] && Set(report.issues.map(\.path)) == [second, cache])
@@ -87,7 +89,7 @@ func testOrphanedResidues(in home: URL) throws {
     precondition(paths.subtracting([logs]).allSatisfy(exists))
     let changed = try RemovalPlan.residues(selected, scanner: scanner, opened: [])
     precondition(changed.items.map(\.path) == [prefs])
-    let failed = changed.execute(included: [prefs], opened: [], running: false) { _ in throw CocoaError(.fileWriteUnknown) }
+    let failed = changed.execute(included: [prefs], opened: [], running: false, riskAccepted: true) { _ in throw CocoaError(.fileWriteUnknown) }
     precondition(failed.moved.isEmpty && failed.recovery == nil && exists(prefs))
     try install(old)
     let after = try scanner.scan()
@@ -98,7 +100,7 @@ func testOrphanedResidues(in home: URL) throws {
     let files = try scanner.scan()
     precondition(files.entries.count == 3 && files.groups.count == 2)
     let batch = try RemovalPlan.residues(files.entries, scanner: scanner, opened: [])
-    let confirm = batch.execute(included: Set(files.entries.map(\.id)), opened: [], running: false) { folder in
+    let confirm = batch.execute(included: Set(files.entries.map(\.id)), opened: [], running: false, riskAccepted: true) { folder in
         try fm.moveItem(at: folder, to: home.appending(path: "Batch Trash"))
     }
     precondition(confirm.issues.isEmpty && confirm.moved.count == 3)

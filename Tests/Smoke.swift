@@ -51,6 +51,7 @@ import Foundation
         precondition(rows.first { $0.name.contains("Rust") }?.paths.count == 1)
         precondition(rows.map(\.bytes) == other.map(\.bytes))
         try checkCleanup(in: fixture.appending(path: "cleanup"))
+        try testIndividualCleanup(in: fixture.appending(path: "individual"))
         let content = try Data(contentsOf: session)
         precondition(content == Data(repeating: 73, count: 8192))
         try testRemovals(in: fixture.appending(path: "removal"))

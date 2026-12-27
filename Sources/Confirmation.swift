@@ -1,20 +1,43 @@
 import SwiftUI
 
+struct RiskAcknowledgement: View {
+    @Binding var accepted: Bool
+
+    var body: some View {
+        Toggle("我已了解上述风险，仍要清理", isOn: $accepted)
+            .toggleStyle(.checkbox).fontWeight(.medium)
+    }
+}
+
 struct ConfirmCleanup: View {
     let plan: CleanupPlan
     let cancel: () -> Void
-    let confirm: () -> Void
+    let confirm: (Bool) -> Void
+    @State private var accepted = false
+
+    private var title: String {
+        if plan.count == 0 { return "暂无可处理的项目" }
+        if plan.requiresAcknowledgement {
+            return plan.rows.count == 1 ? "该项目不建议清理" : "有 \(plan.warnings.count) 项不建议清理"
+        }
+        return "确认移到废纸篓？"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Image(systemName: "trash").font(.title2).foregroundStyle(LensTheme.accent)
-                Text(plan.count > 0 ? "确认移到废纸篓？" : "暂无可处理的文件")
-                    .font(.title2.bold())
+                Label(title, systemImage: plan.requiresAcknowledgement ? "exclamationmark.triangle.fill" : "trash")
+                    .font(.title2.bold()).foregroundStyle(plan.requiresAcknowledgement ? LensTheme.amber : LensTheme.accent)
                 Spacer()
                 Text(capacity(plan.bytes)).font(.title2.monospacedDigit())
             }
-            if plan.count > 0 {
+            if let reason = plan.blocked {
+                Label(reason, systemImage: "lock.fill").foregroundStyle(LensTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let target = plan.target {
+                Text(target.kind == .session ? "仅移动下面这份会话记录，保留其他勾选。" : "将移动下列整个目录及其内容，保留其他勾选。")
+                    .foregroundStyle(LensTheme.muted)
+            } else if plan.count > 0 {
                 Text("已核对 \(plan.rows.count) 项，共 \(plan.count) 个待处理文件。点击箭头可查看完整路径。")
                     .foregroundStyle(LensTheme.muted)
             } else {
@@ -27,43 +50,73 @@ struct ConfirmCleanup: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(plan.rows) { row in
-                        DisclosureGroup {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(row.files, id: \.url) { file in
-                                    Text((file.url.path as NSString).abbreviatingWithTildeInPath)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .textSelection(.enabled)
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
-                        } label: {
-                            HStack {
-                                Text(row.name).fontWeight(.semibold)
-                                if row.grade == .review { Text("手动勾选").font(.caption).foregroundStyle(LensTheme.amber) }
-                                Spacer()
-                                Text(row.files.isEmpty ? "已跳过" : "\(row.files.count) 个 · " + capacity(row.eligibleBytes))
-                                    .monospacedDigit().foregroundStyle(LensTheme.muted)
+                    if let target = plan.target, let row = plan.rows.first {
+                        Text(row.name).font(.headline)
+                        Text(target.path).font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        warning(row)
+                    } else {
+                        ForEach(plan.warnings + plan.rows.filter { $0.grade == .clean || $0.files.isEmpty }) { row in
+                            files(row)
+                            if row.grade == .review && !row.files.isEmpty {
+                                warning(row)
+                            } else {
+                                Text(row.reason).font(.callout).foregroundStyle(LensTheme.muted)
+                                    .fixedSize(horizontal: false, vertical: true).padding(.leading, 16)
                             }
-                        }.disabled(row.files.isEmpty)
-                        Text(row.reason).font(.callout).foregroundStyle(LensTheme.muted)
-                            .fixedSize(horizontal: false, vertical: true).padding(.leading, 16)
-                        Divider()
+                            Divider()
+                        }
                     }
-                }.padding(.trailing, 10)
+                }.padding(.trailing, 10).frame(maxWidth: .infinity, alignment: .leading)
             }
             Text(plan.count > 0
-                 ? "请先保存工作并退出相关应用。确认后，文件将按原路径归入废纸篓里的一个文件夹。清空废纸篓后才会释放空间。"
-                 : "请先保存工作并退出相关应用，再重新扫描。")
-                .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                 ? "请先保存工作并退出相关应用。确认后移入废纸篓，清空前可按原路径移回。清空后，未备份的数据可能无法恢复。"
+                 : "未移动任何项目。请核对状态后重新扫描。")
+                .font(.callout).foregroundStyle(LensTheme.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
             HStack {
+                if plan.requiresAcknowledgement { RiskAcknowledgement(accepted: $accepted) }
                 Spacer()
-                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
-                Button("确认移到废纸篓", role: .destructive, action: confirm)
-                    .buttonStyle(.borderedProminent).tint(.red).disabled(plan.count == 0)
+                Button(plan.count == 0 ? "知道了" : "取消", action: cancel).keyboardShortcut(.cancelAction)
+                if plan.count > 0 {
+                    Button("确认清理", role: .destructive) { confirm(accepted) }
+                        .buttonStyle(.borderedProminent).tint(.red)
+                        .disabled(plan.requiresAcknowledgement && !accepted)
+                }
             }.controlSize(.large)
-        }.padding(24).frame(width: 580, height: 486)
-            .background(LensTheme.panel)
+        }.padding(24).frame(width: 610, height: plan.target == nil ? 500 : 425)
+            .background(LensTheme.panel).tint(LensTheme.accent)
+    }
+
+    private func warning(_ row: Finding) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("清理可能造成的影响").fontWeight(.semibold).foregroundStyle(LensTheme.amber)
+            Text(row.reason).fixedSize(horizontal: false, vertical: true)
+            Text(row.action).font(.callout).foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
+        }.lineSpacing(3).frame(maxWidth: .infinity, alignment: .leading).padding(13)
+            .background(LensTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func files(_ row: Finding) -> some View {
+        DisclosureGroup {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(row.files, id: \.url) { file in
+                    Text((file.url.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+        } label: {
+            HStack {
+                Text(row.name).fontWeight(.semibold)
+                if row.grade == .review && !row.files.isEmpty {
+                    Text("不建议清理").font(.caption).foregroundStyle(LensTheme.amber)
+                }
+                Spacer()
+                Text(row.files.isEmpty ? "已跳过" : "\(row.files.count) 个 · " + capacity(row.eligibleBytes))
+                    .monospacedDigit().foregroundStyle(LensTheme.muted)
+            }
+        }.disabled(row.files.isEmpty)
     }
 }
 
@@ -77,7 +130,7 @@ struct ResultBanner: View {
             Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(success ? LensTheme.accent : LensTheme.amber)
             VStack(alignment: .leading, spacing: 4) {
-                Text("已移到废纸篓 \(result.moved) 个文件（\(capacity(result.bytes))） · 跳过 \(result.skipped) 个 · 失败 \(result.failed) 个")
+                Text("已移到废纸篓 \(result.moved) 项（\(capacity(result.bytes))） · 跳过 \(result.skipped) 项 · 失败 \(result.failed) 项")
                     .fontWeight(.medium)
                 Text(explanation).font(.callout).foregroundStyle(LensTheme.muted)
             }
@@ -91,6 +144,7 @@ struct ResultBanner: View {
 
     private var explanation: String {
         if result.recovery != nil { return "未能移到废纸篓，部分文件无法放回。请检查暂存文件夹，原路径已有的文件未被覆盖。" }
+        if let issue = result.issue { return issue }
         if result.failed > 0 { return "未能移动的文件保留在原处。请检查权限和文件占用后重试。" }
         if result.moved == 0 { return "文件已变化或正被使用。请退出相关应用后重新扫描。" }
         return "如需恢复，可在废纸篓中找回文件。清空废纸篓后才会释放空间。"

@@ -63,7 +63,7 @@ struct CatalogBrowser: View {
         .onAppear { model.show(query) }
         .onChange(of: query) { _, _ in load(0) }
         .sheet(item: $pending) { plan in
-            RemovalReview(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan, included: $0) })
+            RemovalReview(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan, included: $0, accepted: $1) })
         }
         .alert("未执行操作", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("知道了") { errorText = nil }
@@ -137,7 +137,7 @@ struct CatalogBrowser: View {
         }
     }
 
-    private func confirm(_ plan: RemovalPlan, included: Set<String>) {
+    private func confirm(_ plan: RemovalPlan, included: Set<String>, accepted: Bool) {
         guard pending?.id == plan.id, !included.isEmpty, activity == nil, !lifetime.moving else { return }
         pending = nil
         lifetime.moving = true
@@ -152,7 +152,7 @@ struct CatalogBrowser: View {
                 }
                 let active = plan.app.map(running) ?? false
                 let report = await Task.detached {
-                    plan.execute(included: included, opened: opened, running: active) { batch in
+                    plan.execute(included: included, opened: opened, running: active, riskAccepted: accepted) { batch in
                         try FileManager.default.trashItem(at: batch, resultingItemURL: nil)
                     }
                 }.value

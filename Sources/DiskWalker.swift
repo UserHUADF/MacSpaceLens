@@ -26,7 +26,7 @@ enum DiskWalker {
         var partial = false
     }
 
-    static func walk(roots: [String], strict: Bool = false, cancelled: () -> Bool,
+    static func walk(roots: [String], strict: Bool = false, archive: Bool = false, cancelled: () -> Bool,
                      visit: (_ path: String, _ allocated: Int64, _ info: stat, _ partial: Bool) -> Void,
                      issue: (_ path: String) -> Void) {
         // A dispatch worker may be reused by another task. Restore its original policy.
@@ -129,9 +129,10 @@ enum DiskWalker {
                     continue
                 }
                 let type = child.st_mode & S_IFMT
-                if child.st_flags & UInt32(SF_DATALESS) != 0 ||
-                    (strict && (DiskStamp(child).restricted || (type != S_IFREG && type != S_IFDIR) ||
-                                childName.lowercased().hasSuffix(".app"))) {
+                let blockedApp = strict && childName.lowercased().hasSuffix(".app") &&
+                    !(archive && folder.prefix.hasPrefix(root + "/Products/Applications/"))
+                if child.st_flags & UInt32(SF_DATALESS) != 0 || blockedApp ||
+                    (strict && (DiskStamp(child).restricted || (type != S_IFREG && type != S_IFDIR))) {
                     stack[index].partial = true
                     continue
                 }

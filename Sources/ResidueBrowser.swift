@@ -32,7 +32,7 @@ struct ResidueBrowser: View {
                 HStack(alignment: .top, spacing: 16) {
                     groupList(visible).frame(minWidth: 310, idealWidth: 360, maxWidth: 410)
                     if let current = visible.first(where: { $0.id == selected }) ?? visible.first {
-                        ResidueInspector(group: current, marked: $session.marked).id(current.id)
+                        ResidueInspector(group: current, marked: $session.marked) { review(only: $0) }.id(current.id)
                     } else {
                         ContentUnavailableView("没有匹配的应用标识", systemImage: "magnifyingglass")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -68,7 +68,7 @@ struct ResidueBrowser: View {
             failed = result == nil
         }
         .sheet(item: $pending) { plan in
-            RemovalReview(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan, included: $0) })
+            RemovalReview(plan: plan, cancel: { pending = nil }, confirm: { confirm(plan, included: $0, accepted: $1) })
         }
         .alert("未执行清理", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("知道了") { errorText = nil }
@@ -83,9 +83,12 @@ struct ResidueBrowser: View {
         revision += 1
     }
 
-    private func review() {
+    private func review(only: Residue? = nil) {
         guard let scan = session.scan, pending == nil, activity == nil, !lifetime.moving, !lifetime.checking else { return }
-        let choices = scan.entries.filter { session.marked.contains($0.id) }.sorted { $0.id < $1.id }
+        let choices = scan.entries.filter { entry in
+            if let only { return entry.id == only.id && entry.item.stamp == only.item.stamp }
+            return session.marked.contains(entry.id)
+        }.sorted { $0.id < $1.id }
         guard !choices.isEmpty else { return }
         let scanner = catalog.residueScanner
         lifetime.checking = true
@@ -102,7 +105,7 @@ struct ResidueBrowser: View {
         }
     }
 
-    private func confirm(_ plan: RemovalPlan, included: Set<String>) {
+    private func confirm(_ plan: RemovalPlan, included: Set<String>, accepted: Bool) {
         guard plan.isResidue, pending?.id == plan.id, !included.isEmpty, activity == nil, !lifetime.moving else { return }
         pending = nil
         lifetime.moving = true
@@ -111,7 +114,7 @@ struct ResidueBrowser: View {
             defer { activity = nil; lifetime.finish() }
             do {
                 let report = try await Task.detached {
-                    plan.execute(included: included, opened: try FileID.opened(), running: false) { batch in
+                    plan.execute(included: included, opened: try FileID.opened(), running: false, riskAccepted: accepted) { batch in
                         try FileManager.default.trashItem(at: batch, resultingItemURL: nil)
                     }
                 }.value
@@ -234,7 +237,7 @@ struct ResidueBrowser: View {
             Text("已勾选 \(selected.count) 项").foregroundStyle(LensTheme.muted)
             Text(capacity(selected.reduce(0) { $0 + $1.item.bytes }))
                 .font(.system(size: 17, weight: .semibold, design: .rounded))
-            Button(action: review) {
+            Button { review() } label: {
                 Label("批量清理", systemImage: "trash").fontWeight(.semibold).padding(.horizontal, 8).padding(.vertical, 2)
             }.controlSize(.large).buttonStyle(.borderedProminent).tint(.red)
                 .disabled(selected.isEmpty).help("先核对清单，确认后移入废纸篓")
@@ -246,6 +249,7 @@ struct ResidueBrowser: View {
 private struct ResidueInspector: View {
     let group: ResidueGroup
     @Binding var marked: Set<String>
+    let preview: (Residue) -> Void
 
     var body: some View {
         ScrollView {
@@ -270,7 +274,7 @@ private struct ResidueInspector: View {
                             .padding(.top, 3)
                         VStack(spacing: 0) {
                             ForEach(matches) { entry in
-                                itemRow(entry.item)
+                                itemRow(entry)
                                 if entry.id != matches.last?.id { Divider() }
                             }
                         }.padding(.horizontal, 14).background(LensTheme.canvas, in: RoundedRectangle(cornerRadius: 10))
@@ -281,14 +285,18 @@ private struct ResidueInspector: View {
             .background(LensTheme.panel, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func itemRow(_ item: RemovalItem) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func itemRow(_ entry: Residue) -> some View {
+        let item = entry.item
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Toggle(item.role.rawValue, isOn: Binding(get: { marked.contains(item.path) }, set: { checked in
                     if checked { marked.insert(item.path) } else { marked.remove(item.path) }
                 })).toggleStyle(.checkbox).fontWeight(.medium)
                 Spacer()
                 Text(capacity(item.bytes)).monospacedDigit()
+                Button("确认清理") { preview(entry) }
+                    .help("仅核对这一个位置，不包含其他勾选")
+                    .accessibilityLabel("确认清理" + item.role.rawValue + " " + item.path)
             }
             Text(item.role.residueAdvice).font(.callout).foregroundStyle(LensTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -306,15 +314,15 @@ private struct ResidueInspector: View {
     }
 }
 
-private extension RemovalRole {
+extension RemovalRole {
     var residueAdvice: String {
         switch self {
-        case .cache: return "通常可重新生成，确认不再需要离线内容后可清理。"
-        case .logs: return "无需排查旧问题时可清理。"
-        case .preferences: return "重新安装后可能无法恢复原设置。"
-        case .state: return "可能含未保存的窗口和会话，建议保留。"
-        case .support: return "可能含本地文档或数据库，建议先备份。"
-        case .website: return "可能丢失登录状态与离线网页数据。"
+        case .cache: return "离线资源可能不可用，再次使用时需要重新下载。"
+        case .logs: return "旧报错和运行记录可能无法找回，影响故障排查。"
+        case .preferences: return "自定义设置和快捷键可能丢失，重新安装也未必能恢复。"
+        case .state: return "原窗口和会话可能无法继续，未保存的编辑内容可能丢失。"
+        case .support: return "本地文档、项目数据库及未同步的修改可能丢失，重新安装无法保证找回。"
+        case .website: return "可能退出已登录的账号，丢失网页离线数据和本地草稿。"
         default: return ""
         }
     }

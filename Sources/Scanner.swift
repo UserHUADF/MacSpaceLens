@@ -107,7 +107,8 @@ enum Scanner {
         let developer = library.appending(path: "Developer")
 
         func add(_ title: String, _ category: String, _ grade: Grade, _ urls: [URL],
-                 _ reason: String, _ action: String, minimum: Int64 = 0, rule: CleanupRule? = nil) {
+                 _ reason: String, _ action: String, minimum: Int64 = 0, rule: CleanupRule? = nil,
+                 individual: SingleTarget.Kind? = nil) {
             let matches = rule?.matcher()
             var files = [CacheFile]()
             var incomplete = false
@@ -142,10 +143,12 @@ enum Scanner {
             guard size > minimum || incomplete else { return }
             let noCandidates = grade == .clean && files.isEmpty && !incomplete
             let status: Grade = grade == .clean && (incomplete || noCandidates) ? .review : grade
+            let targets = !incomplete && rule == nil && grade != .clean
+                ? individual.map { SingleTarget.list($0, roots: paths, home: home.path) } ?? [] : []
             findings.append(Finding(id: category + "/" + title, name: title, category: category,
                                     grade: status, bytes: size, paths: paths, reason: reason,
                                     action: noCandidates ? "暂无符合条件的缓存，建议保留并稍后重新扫描。" : action,
-                                    partial: incomplete, files: incomplete ? [] : files))
+                                    partial: incomplete, files: incomplete ? [] : files, targets: targets))
         }
 
         for (name, path) in [("Chrome", "Google/Chrome"), ("Microsoft Edge", "Microsoft Edge"),
@@ -177,7 +180,7 @@ enum Scanner {
             ["pnpm/v11/metadata", "pnpm/v11/metadata-full", "pnpm/metadata-v1.3"].map { caches.appending(path: $0) },
             "再次安装软件包时会重新请求版本信息。", "确认没有安装任务，保留 pnpm 的 store 依赖仓库。", rule: .pnpm)
         add("Homebrew 下载包", "开发工具", .review, [caches.appending(path: "Homebrew/downloads")],
-            "可能含不便重新下载的旧版安装包。", "用 Homebrew 预览可清理项，确认无需离线安装后再处理。", rule: .homebrew)
+            "清理后安装或回退版本需要重新下载。旧版安装包若已下架，可能无法恢复该版本。", "确认无需离线安装，另存仍需使用的安装包。", rule: .homebrew)
 
         for name in ["Notion", "Orca", "Antigravity", "Code", "Cursor", "Claude", "Codex", "Steam"] {
             var roots = [support.appending(path: name)]
@@ -210,40 +213,40 @@ enum Scanner {
             let app = label?.capitalized ?? name
             add(updater ? app + " 更新缓存（" + name + "）" : name + " 缓存", "应用缓存", .review,
                 [caches.appending(path: name)],
-                updater ? "可能包含已下载但尚未安装的更新，误删后需重新下载。" : "此目录可能同时保存离线内容和临时资源。",
+                updater ? "清理可能中断待安装的更新，下次升级需要重新下载，离线时可能无法完成安装。" : "整个缓存目录会被移走。离线资源和未同步的临时内容可能丢失，应用下次启动可能需要重新下载。",
                 updater ? "确认更新已完成并退出应用，再检查旧安装包。" : "优先在应用设置中清理，保留离线内容和用户数据。",
-                minimum: 20_000_000)
+                minimum: 20_000_000, individual: .appCache)
         }
 
         add("Xcode 构建目录", "开发工具", .review, [developer.appending(path: "Xcode/DerivedData")],
-            "含构建产物、索引和包依赖，可能有本地修改。", "仅处理索引、模块缓存及编译中间文件，保留包依赖和产品。", rule: .xcode)
+            "正在进行的构建可能失败。下次编译和索引需要重建，代码补全可能暂时不可用。", "退出 Xcode 并停止构建。仅处理索引、模块缓存及编译中间文件，保留包依赖和产品。", rule: .xcode)
         add("真机调试支持文件", "开发工具", .review,
             ["iOS", "watchOS", "tvOS"].map { developer.appending(path: "Xcode/" + $0 + " DeviceSupport") },
-            "再次调试相应系统时可能需要重新准备设备。", "根据仍在使用的设备版本检查旧调试符号。")
+            "对应版本的真机调试可能暂时不可用，崩溃堆栈也可能无法还原。重新连接设备后可能需要重新准备调试符号。", "退出 Xcode，只选择不再使用的系统版本。", individual: .device)
         add("模拟器设备数据", "开发工具", .review, [developer.appending(path: "CoreSimulator/Devices")],
-            "可能包含测试应用及其本地数据。", "在 Xcode → Window → Devices and Simulators 中逐台核实。")
+            "直接删除设备目录可能使模拟器无法启动，测试应用及其本地数据也可能丢失。", "在 Xcode → Window → Devices and Simulators 中逐台核实。")
         add("Xcode 发布归档", "开发工具", .keep, [developer.appending(path: "Xcode/Archives")],
-            "包含已发布版本和崩溃分析所需的符号。", "保留或先备份，再通过 Xcode Organizer 管理。")
+            "该版本的构建产物和调试符号将被移走。若没有备份，可能无法重新导出原安装包，也无法还原线上崩溃堆栈。", "先备份完整归档与调试符号，并退出 Xcode。", individual: .archive)
         add("pnpm 依赖仓库", "开发工具", .keep, [library.appending(path: "pnpm/store")],
-            "多个项目可能共用同一份依赖。", "如需整理，使用 pnpm 的仓库管理功能，保留整个项目环境。")
+            "多个项目可能共用这个版本的依赖仓库。清理后可能需要重新下载依赖，离线安装或构建可能失败。", "停止所有安装和构建，确认旧版依赖仍可获取。优先使用 pnpm 管理。", individual: .store)
         add("本地运行时与工具资源", "开发工具", .keep, [home.appending(path: ".cache")],
-            "可能含运行环境、模型和离线依赖。", "先确认具体工具，再在对应应用中管理，避免整目录移除。")
+            "选中工具的模型、浏览器组件或离线依赖可能丢失。依赖它们的任务可能中断，恢复需要重新下载或安装。", "退出相关工具并备份本地模型和依赖。每次仅处理一个已识别的子目录。", individual: .tool)
         let pending = meter.names(support).filter {
             $0.hasPrefix("空间透镜-") && UUID(uuidString: String($0.dropFirst("空间透镜-".count))) != nil
         }
         add("未完成的清理暂存", "应用数据", .keep, pending.map { support.appending(path: $0) },
             "这些文件可能来自一次中断或未能完成的清理。", "在访达中检查暂存文件，按目录结构找回需要的文件。")
         add("Codex 会话记录", "应用数据", .keep, [home.appending(path: ".codex/sessions")],
-            "包含对话和任务历史。", "保留需要追溯的会话，优先通过 Codex 管理。")
+            "移走这一份本地会话后，可能无法继续原对话、查看工具输出或追溯任务过程。清空废纸篓后，没有备份的记录可能无法找回。", "核对会话日期和标识，先备份记录，再退出 Codex 和相关命令行任务。", individual: .session)
         add("Claude 虚拟机资源", "应用数据", .keep,
             ["Claude-3p/vm_bundles", "Claude/vm_bundles"].map { support.appending(path: $0) },
-            "虚拟磁盘可能保存本地工作状态。", "确认任务结束并备份重要数据后，在 Claude 中管理。")
+            "整个虚拟机包会被移走，包括虚拟磁盘中的本地会话、文件与未同步的工作进度。重建虚拟机不会找回这些数据。", "先导出重要文件并备份虚拟机包，停止任务并完全退出 Claude。", individual: .vm)
         add("Steam 游戏库", "应用数据", .review, [support.appending(path: "Steam/steamapps")],
-            "包含游戏、模组及下载进度。", "通过 Steam 的储存空间设置迁移或卸载不再使用的游戏。")
+            "直接移走游戏库可能导致游戏无法启动，丢失本地模组、未同步存档或下载进度。", "通过 Steam 的储存空间设置迁移或卸载不再使用的游戏。")
         add("Notion 离线缓存", "应用数据", .review, [support.appending(path: "Notion/Partitions/notion/Service Worker/CacheStorage")],
-            "离线资源可能需要重新同步。", "确认文档已同步，再通过 Notion 的帮助菜单处理本地缓存。")
+            "离线页面和附件可能无法打开，未同步的修改可能丢失。需要联网后重新下载内容。", "确认文档和附件均已同步，并完全退出 Notion。", individual: .notion)
         add("应用日志", "应用数据", .review, [library.appending(path: "Logs")],
-            "日志可用于排查异常。", "一键清理只处理七天前的旧日志，保留近期与正在使用的日志。", rule: .logs)
+            "旧日志将无法用于追溯故障时间和报错细节，可能影响崩溃排查或售后诊断。", "先备份排查所需的日志。仅处理七天前的旧日志，保留近期与正在使用的日志。", rule: .logs)
 
         let assets = systemRoot.appending(path: "System/Volumes/Data/System/Library/AssetsV2")
         let resources = meter.names(assets)
@@ -280,9 +283,9 @@ enum Scanner {
         add("临时 Go 编译缓存", "临时文件", .clean, go,
             "已识别 Go 编译缓存分片。", "确认编译任务已结束，仅核查列出的缓存目录，保留上级项目。", rule: .go)
         add("临时 Swift 模块", "临时文件", .review, swift,
-            "已识别模块文件，可能仍有构建任务在使用。", "确认任务已结束，并核实模块能从源码重新生成。", rule: .swift)
+            "清理可能使当前的 Swift 构建失败。若缺少源码或对应工具链，模块可能无法重新生成。", "确认任务已结束，并核实模块能从源码重新生成。", rule: .swift)
         add("临时 Rust 构建产物", "临时文件", .review, rust,
-            "包含 Cargo 构建记录及可能需要保留的可执行文件。", "只处理调试版增量编译缓存，保留可执行文件、源码和发布产物。", rule: .cargo)
+            "清理可能中断 Cargo 的增量构建。下次调试可能需要重新编译，耗时会增加。", "停止构建。只处理调试版增量编译缓存，保留可执行文件、源码和发布产物。", rule: .cargo)
 
         // Other apps' protected containers may trigger a macOS privacy prompt on access.
         let containers = library.appending(path: "Containers")

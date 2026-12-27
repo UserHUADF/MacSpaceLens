@@ -113,14 +113,16 @@ func testUninstall(in home: URL) throws {
     let all = Set(plan.items.map(\.path))
     let onlyCache = plan.execute(included: [safe.deletingLastPathComponent().path], opened: [], running: false) { _ in preconditionFailure() }
     precondition(onlyCache.moved.isEmpty && exists(safe))
-    let busy = plan.execute(included: all, opened: [], running: true) { _ in preconditionFailure() }
+    let noConsent = plan.execute(included: all, opened: [], running: false) { _ in preconditionFailure() }
+    precondition(noConsent.moved.isEmpty && exists(program) && exists(doc))
+    let busy = plan.execute(included: all, opened: [], running: true, riskAccepted: true) { _ in preconditionFailure() }
     precondition(busy.moved.isEmpty && exists(program) && exists(doc))
     let newFile = program.appending(path: "Contents/Helpers/new data")
     try file(newFile)
-    let stale = plan.execute(included: all, opened: [], running: false) { _ in preconditionFailure() }
+    let stale = plan.execute(included: all, opened: [], running: false, riskAccepted: true) { _ in preconditionFailure() }
     precondition(stale.moved.isEmpty && exists(safe) && exists(settings) && exists(newFile))
     let updated = try indexed().1
-    let failure = preview(updated).execute(included: all, opened: [], running: false) { _ in throw CocoaError(.fileWriteUnknown) }
+    let failure = preview(updated).execute(included: all, opened: [], running: false, riskAccepted: true) { _ in throw CocoaError(.fileWriteUnknown) }
     precondition(failure.moved.isEmpty && failure.recovery == nil && [program, safe, logs, settings, doc].allSatisfy(exists))
     let next = try indexed().1
     let confirmed = preview(next)
@@ -128,7 +130,7 @@ func testUninstall(in home: URL) throws {
     let afterPreview = library.appending(path: "HTTPStorages/\(id)/new")
     try file(afterPreview)
     let trash = home.appending(path: "Simulated Trash")
-    let report = confirmed.execute(included: paths, opened: [], running: false) { try fm.moveItem(at: $0, to: trash) }
+    let report = confirmed.execute(included: paths, opened: [], running: false, riskAccepted: true) { try fm.moveItem(at: $0, to: trash) }
     precondition(report.moved.count == 4 && !exists(program) && !exists(safe) && !exists(logs) && !exists(settings))
     precondition([doc, similar, shared, byName, container, afterPreview].allSatisfy(exists))
     precondition(exists(trash.appending(path: String(program.path.dropFirst()))))

@@ -132,17 +132,28 @@ struct CleanupResult {
     var skipped = 0
     var failed = 0
     var recovery: URL?
+    var issue: String?
 }
 
 struct CleanupPlan: Identifiable {
     let id = UUID()
     let rows: [Finding]
     let skipped: Int
-    var count: Int { rows.reduce(0) { $0 + $1.files.count } }
-    var bytes: Int64 { rows.reduce(0) { $0 + $1.eligibleBytes } }
+    private(set) var target: SingleTarget?
+    private(set) var blocked: String?
+    private var individual: RemovalPlan?
+    private(set) var single = false
+    var count: Int { target == nil ? rows.reduce(0) { $0 + $1.files.count } : individual?.items.count ?? 0 }
+    var bytes: Int64 { target == nil ? rows.reduce(0) { $0 + $1.eligibleBytes } : individual?.items.first?.bytes ?? 0 }
+    var warnings: [Finding] {
+        guard count > 0 else { return [] }
+        return rows.filter { $0.grade != .clean && (target != nil || !$0.files.isEmpty) }
+    }
+    var requiresAcknowledgement: Bool { !warnings.isEmpty }
 
     // Freeze this exact set for the confirmation sheet. Do not discover new files on commit.
-    init(rows selected: [Finding], opened: Set<FileID>) {
+    init(rows selected: [Finding], opened: Set<FileID>, single: Bool = false) {
+        self.single = single
         var omitted = 0
         rows = selected.filter(\.canClean).map { row in
             var ready = row
@@ -152,14 +163,42 @@ struct CleanupPlan: Identifiable {
         }
         skipped = omitted
     }
+
+    init(single row: Finding, target: SingleTarget, policy: RemovalPolicy = .current,
+         opened: Set<FileID>, active: Set<String>) {
+        single = true
+        rows = [row]
+        skipped = 0
+        self.target = target
+        guard row.grade != .clean, !row.partial, row.files.isEmpty, row.targets.contains(target) else {
+            blocked = "该项目不在可核验的单项范围内，未移动任何内容。"
+            return
+        }
+        guard !target.inUse(active) else {
+            blocked = "关联应用正在运行，请先保存工作并完全退出应用，再重新扫描。"
+            return
+        }
+        let plan = RemovalPlan.individual(target, policy: policy, opened: opened)
+        individual = plan
+        blocked = plan.issues.first?.reason
+    }
 }
 
 extension CleanupPlan {
     // Keep one recoverable tree in Trash instead of thousands of unrelated cache names.
-    func execute(stagingParent: URL, opened: Set<FileID>,
+    func execute(stagingParent: URL, opened: Set<FileID>, riskAccepted: Bool = false, active: Set<String> = [],
                  progress: ((Int, Int) -> Void)? = nil, trash: (URL) throws -> Void) -> CleanupResult {
         var result = CleanupResult(skipped: skipped)
-        guard count > 0 else { return result }
+        guard count > 0, blocked == nil, !requiresAcknowledgement || riskAccepted else { return result }
+        if let target {
+            guard let individual, !target.inUse(active) else {
+                return CleanupResult(skipped: 1, issue: "关联应用正在运行，已保留此项。")
+            }
+            let report = individual.execute(included: [target.path], opened: opened, running: false,
+                                            riskAccepted: riskAccepted, trash: trash)
+            return CleanupResult(moved: report.moved.count, bytes: report.bytes, failed: report.issues.count,
+                                 recovery: report.recovery, issue: report.issues.first?.reason)
+        }
         let batch = stagingParent.appending(path: "空间透镜-\(UUID().uuidString)", directoryHint: .isDirectory)
         let fm = FileManager.default
         do {

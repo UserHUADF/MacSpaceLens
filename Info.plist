@@ -8,8 +8,8 @@
     <key>CFBundleName</key><string>空间透镜</string>
     <key>CFBundleDisplayName</key><string>空间透镜</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>CFBundleVersion</key><string>5</string>
-    <key>CFBundleShortVersionString</key><string>1.4.0</string>
+    <key>CFBundleVersion</key><string>6</string>
+    <key>CFBundleShortVersionString</key><string>1.5.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSDesktopFolderUsageDescription</key><string>用于在本机查找桌面中的文件、应用和安装包，统计磁盘占用。仅在你勾选或选择卸载并确认后，才把项目移到废纸篓。</string>

@@ -3,8 +3,9 @@ import SwiftUI
 struct RemovalReview: View {
     let plan: RemovalPlan
     let cancel: () -> Void
-    let confirm: (Set<String>) -> Void
+    let confirm: (Set<String>, Bool) -> Void
     @State private var changed = Set<String>()
+    @State private var accepted = false
 
     private func included(_ item: RemovalItem) -> Bool {
         if item.role.optionalData && !plan.isResidue { return changed.contains(item.path) }
@@ -12,18 +13,19 @@ struct RemovalReview: View {
     }
 
     private func toggle(_ path: String) {
+        accepted = false
         if !changed.insert(path).inserted { changed.remove(path) }
     }
 
     private var height: CGFloat {
         if plan.items.isEmpty && plan.issues.count == 1 { return 260 }
-        if plan.items.count == 1 && plan.issues.isEmpty { return plan.isResidue ? 414 : 350 }
-        return 526
+        if plan.items.count == 1 && plan.issues.isEmpty { return plan.isResidue ? 462 : 350 }
+        return plan.isResidue || plan.items.contains(where: \.role.optionalData) ? 565 : 526
     }
 
     private var title: String {
         if plan.items.isEmpty { return plan.app == nil ? "没有可移动的项目" : "暂时无法卸载" }
-        if plan.isResidue { return "确认清理卸载残留？" }
+        if plan.isResidue { return plan.items.count == 1 ? "该项目不建议清理" : "不建议直接清理这些残留" }
         return plan.app == nil ? "确认批量删除？" : "确认卸载应用？"
     }
 
@@ -37,10 +39,12 @@ struct RemovalReview: View {
         let chosen = plan.items.filter(included)
         let bytes = chosen.reduce(Int64(0)) { $0 + $1.bytes }
         let personal = chosen.filter(\.role.optionalData).count
+        let needsConsent = !chosen.isEmpty && (plan.isResidue || personal > 0)
         let combined = plan.app != nil && chosen.count > 1
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(title, systemImage: "trash").font(.title2.bold())
+                Label(title, systemImage: needsConsent ? "exclamationmark.triangle.fill" : "trash")
+                    .font(.title2.bold()).foregroundStyle(needsConsent ? LensTheme.amber : .primary)
                 Spacer()
                 if !chosen.isEmpty {
                     Text("\(chosen.count) 项  ·  " + capacity(bytes)).font(.headline.monospacedDigit())
@@ -59,7 +63,7 @@ struct RemovalReview: View {
                     ForEach(plan.items.filter { !$0.role.optionalData }) { item in itemRow(item) }
                     if plan.items.contains(where: { $0.role.optionalData }) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(plan.isResidue ? "手动选择的个人数据" : "个人数据 · 默认保留", systemImage: "exclamationmark.triangle")
+                            Label("个人数据 · 不建议清理", systemImage: "exclamationmark.triangle")
                                 .fontWeight(.semibold)
                             Text("可能含设置、会话、登录状态或本地文档。请先备份需要的内容。")
                                 .font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -71,25 +75,30 @@ struct RemovalReview: View {
             }
             .background(LensTheme.canvas, in: RoundedRectangle(cornerRadius: 10))
             if !plan.items.isEmpty {
-                Text(plan.isResidue ? "确认后移入废纸篓，清空前可按原路径恢复。不会卸载应用。" :
+                Text(plan.isResidue ? "确认后移入废纸篓，清空前可按原路径恢复。清空后，未备份的数据可能无法找回。" :
                      "确认后移入废纸篓，不会自动清空。同步目录的删除可能影响其他设备。清空前可按原路径恢复。")
                     .font(.callout).foregroundStyle(LensTheme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if needsConsent {
+                HStack {
+                    RiskAcknowledgement(accepted: $accepted)
+                    Spacer()
+                    if personal > 0 {
+                        Text("含 \(personal) 项可能的个人数据").font(.callout.weight(.medium)).foregroundStyle(LensTheme.amber)
+                    }
+                }
             }
             HStack(spacing: 12) {
                 Button(plan.items.isEmpty ? "知道了" : "取消", action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
-                if plan.isResidue && personal > 0 {
-                    Label("含 \(personal) 项可能的个人数据", systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout.weight(.medium)).foregroundStyle(LensTheme.amber)
-                }
                 if combined, let app = plan.app {
-                    Button("仅卸载应用", role: .destructive) { confirm([app.path]) }
+                    Button("仅卸载应用", role: .destructive) { confirm([app.path], false) }
                         .help("只移动应用包，保留全部残留和个人数据")
                 }
                 if !plan.items.isEmpty {
                     let action = plan.app == nil ? "确认移到废纸篓" : (combined ? "确认卸载并清理" : "确认卸载应用")
-                    Button(action, role: .destructive) { confirm(Set(chosen.map(\.path))) }
-                        .buttonStyle(.borderedProminent).tint(.red).disabled(chosen.isEmpty)
+                    Button(plan.isResidue ? "确认清理" : action, role: .destructive) { confirm(Set(chosen.map(\.path)), accepted) }
+                        .buttonStyle(.borderedProminent).tint(.red).disabled(chosen.isEmpty || (needsConsent && !accepted))
                 }
             }.controlSize(.large)
         }
@@ -123,6 +132,11 @@ struct RemovalReview: View {
             }
             Text(item.path).font(.system(size: 12, design: .monospaced)).foregroundStyle(LensTheme.muted)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if plan.isResidue || item.role.optionalData {
+                Text(item.role.residueAdvice).font(.callout)
+                    .foregroundStyle(active ? LensTheme.amber : LensTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, 12).overlay(alignment: .bottom) { Divider() }
     }
